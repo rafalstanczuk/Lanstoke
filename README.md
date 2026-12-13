@@ -1,0 +1,336 @@
+# LocalNetworkAndroidAgents
+
+An Android build and test server for Claude Code sessions on other computers, over the **local
+network only**. One Linux machine with the Android SDK and emulators, the **SERVER**, runs Gradle
+builds, AVD emulators, instrumented tests and device actions. Claude Code sessions on other
+machines, the **CLIENTs**, send it jobs and pull the results back. No cloud relay, no MCP server, no
+Claude message passing and no Anthropic API key: plain SSH between machines on the same LAN.
+
+Every command below says where it runs: **SERVER** or **CLIENT**.
+
+## Fast setup
+
+Each machine gets a clone of this repository and runs its own installer, which asks before every
+change and can be run again at any time. Only two small public key files are copied by hand (USB
+stick, `scp`, anything: they are public). Which installer makes which key file, and when you copy it
+where: [Keys](#keys-what-each-installer-makes-and-what-you-copy); all steps in [Set up](#set-up).
+
+### SERVER (once)
+
+The Linux machine with the Android SDK that runs the builds and AVDs.
+
+1. **SERVER:** have the Android SDK: Android Studio (its setup wizard downloads the SDK and accepts
+   the licences), or the command-line tools alone. In Studio's SDK Manager, SDK Tools, tick Android
+   SDK Platform-Tools, Android Emulator and **Android SDK Command-line Tools (latest)** (lna's
+   `sdk install` and `avd create` use them). AVDs: make some here (Device Manager), or let CLIENTs
+   order their own (on by default, step 6). No environment variables are needed.
+2. **SERVER:** clone this repository, then in the clone run `server/install.sh`. Answer its
+   questions; Enter takes what it found. It installs what is missing (bubblewrap, rsync, …), uses your
+   JDK 17+ for Gradle (`JAVA_HOME`'s or one in `/usr/lib/jvm`; one in your home folder only after a
+   `y`, mounted read-only; with none it offers OpenJDK 17), asks for the SDK and AVD folders, puts this account in the `kvm` group when it is not
+   (emulators need `/dev/kvm`; then log in again), checks the SDK's Command-line Tools (`android`,
+   `avdmanager`; it prints how to add them), sets up sshd, starts the lna server, and writes
+   `keys/servers/<server>.pub`.
+3. **Copy** `keys/servers/<server>.pub` into each CLIENT's clone, folder `keys/servers/`.
+4. After a CLIENT has run its installer: **copy** its `keys/peers/<client>.pub` into this clone,
+   folder `keys/peers/`, then **SERVER:** `server/install.sh` again and type `y` to accept that CLIENT.
+5. **SERVER:** `server/install.sh check` reports every step without changing anything.
+6. Optional, in `lna.local.conf` at the root of the clone: CLIENTs make their own AVDs here by
+   default, within the disk limits (`LNA_AVD_CREATE_MAX`, `LNA_AVD_MIN_FREE_GB`); `LNA_AVD_CREATE=off`
+   makes their orders wait for **SERVER:** `server/install.sh setup`. `LNA_WIPE_AVDS=` and
+   `LNA_UNINSTALL_AVDS=` list your own AVDs a CLIENT may change for good.
+
+Later on the SERVER: `server/install.sh update` after each push, `server/install.sh setup` for what
+CLIENTs asked for (AVDs, JDKs), `server/lna-server.sh errors` for what went wrong.
+
+### CLIENT (each machine that sends work)
+
+1. **CLIENT:** clone this repository.
+2. **Copy** the SERVER's `keys/servers/<server>.pub` into this clone, folder `keys/servers/`.
+3. **CLIENT:** in the clone run `client/install.sh`. It asks this CLIENT's name and where the Claude
+   skill goes, makes the SSH key, pins the SERVER's host key and names the file to copy.
+4. **Copy** `keys/peers/<client>.pub` into the SERVER's clone (`keys/peers/`); the SERVER's user runs
+   `server/install.sh` there and types `y` (SERVER step 4).
+5. **CLIENT:** `client/install.sh check` ends with `SERVER <name> answers: PONG …`.
+6. **CLIENT:** in a Claude Code session, ask for a build or a test "on the lna server": the
+   `lna-android-remote` skill does the rest. By hand: `lna-client.sh status`, then
+   `lna-client.sh build <project-dir> assembleDebug`.
+
+Later on the CLIENT: `client/install.sh update`; `lna-client.sh help | tail -1` names the commit the
+SERVER runs.
+
+## Capabilities
+
+What a CLIENT's Claude session can do on the SERVER, through `lna-client.sh`:
+
+| area | what | how |
+|---|---|---|
+| code | send a project; only changes travel (rsync), the SERVER keeps its build dirs | `push <dir> [name]` |
+| Gradle | any task, with the flags the SERVER allows; a warm daemon per CLIENT; errors summarised | `build <dir> <tasks>` (push + build + pull) |
+| unit tests, lint | `testDebugUnitTest --tests …`, `lintDebug` … ; reports come back | `build <dir> <tasks>` |
+| instrumented tests | starts or reuses an AVD, runs `connectedDebugAndroidTest`, pulls reports, logcat and crashes | `itest <dir> <avd> [tasks]` |
+| build here, test there | upload APKs built on the CLIENT, install them, `am instrument` with arguments, or through the AndroidX Test Orchestrator | `install <avd> [queryable] <apk>…`, `device <avd> instrument / orchestrate …` |
+| emulators | list (emulator version, each AVD's system image), boot headless, cold and `-read-only` (the AVD's disk images and snapshots stay unchanged; the emulator still rewrites its launch files there, as every boot does) with a software GPU mode, stop; at most `LNA_MAX_EMUS` at once; wipe the data of an AVD, or remove an app from it for good, where the SERVER's user allows it | `avd list / start [gpu=…] / stop / log / wipe / uninstall` |
+| custom AVDs | each AVD's image, device, RAM, data size, disk use and the memory it needs to run, so a session reuses one that fits; when none does, a new AVD from an image and device profile with its own RAM, data size, cores, keyboard (the image downloaded if missing), within the SERVER's disk limits, where its user allows it (else the order waits for them); delete one you made | `avd list / images / create / delete` |
+| driving the app | install, launch, clear, stop; tap, swipe, text, key; fingerprint touch; reboot | `device <avd> …` |
+| looking at the app | screenshot, UI hierarchy dump, logcat (filtered, buffer size), files from `/sdcard`; clear TestStorage outputs | `shot`, `device <avd> ui-dump / logcat / logcat-size / pull / clear-outputs` |
+| guest shell | a fixed list of commands (am, cmd, dumpsys, settings, locksettings …), plain words | `device <avd> shell …` |
+| SDK | list packages; install platforms, build-tools, NDK, CMake (system images only through `avd create`); a build that lacks a platform or build-tools package gets it installed and runs once more (`LNA_SDK_AUTO_INSTALL`) | `sdk list / install` |
+| bookkeeping | capacity (load, memory, builds and AVDs running and allowed, how many of each can start now), disk free for the SDK and AVDs, JDKs, AVDs, locks; past jobs, their logs; cancel one | `status`, `jobs`, `log`, `cancel` |
+| cleaning up | a CLIENT deletes its own pushed project (with its build dirs; refused while it builds), the results of its finished jobs, its uploads | `remove <project> / _out [<id>] / _in` |
+| updates | the CLIENT's clone, then the SERVER, fast-forward to what is pushed; the SERVER only where its user turned that on (`LNA_REMOTE_UPDATE=on`); the CLIENT skill does it once a session | `update` |
+
+What the SERVER guarantees:
+
+- **Only onboarded keys get in.** A CLIENT key works only after someone at the SERVER accepted it
+  (`server/install.sh` asks), and only from the SERVER's LAN. It runs lna jobs and nothing else: no
+  shell, no port forwarding, no other command.
+- **Jobs are words, never shell text.** Each word is checked against a fixed character set, then
+  against the job's own rules.
+- **Builds are sandboxed.** Gradle runs in a per-CLIENT bubblewrap box that sees only that CLIENT's
+  workspace, its own Gradle home and the read-only SDK.
+- **Boxes and AVDs have a network of their own** (`LNA_NETWORK=own`, the default): public IPv4
+  addresses only, through lna's filter. A build or an app under test reaches neither the SERVER (its
+  adb server and the devices on it) nor its LAN; a test's build reaches its own AVD alone.
+- **The SERVER's own use comes first.** With the holders tool installed (`server/install.sh` offers
+  it), an AVD or a build that the SERVER's user or a Claude session there is using makes lna wait or
+  refuse.
+- **Builds share the SERVER by measure**: `LNA_MAX_GRADLE` at once (one unless its user allows more),
+  never two in one project, a second only with enough free memory, each sized from the load; queued;
+  time caps on every job; idle emulators and sandboxes stop by themselves.
+- **AVDs stay as they are.** lna boots them `-read-only`; only `avd wipe` and `avd uninstall` change
+  one, and only an AVD the SERVER's user listed for that job (`LNA_WIPE_AVDS`, `LNA_UNINSTALL_AVDS`)
+  or one a CLIENT made, while no emulator runs it. `avd create` only adds AVDs, up to a count and
+  never below a free-disk limit; with `LNA_AVD_CREATE=off` the order waits for `server/install.sh setup`.
+- **Nothing listens on the LAN besides sshd.** The job server itself listens on 127.0.0.1.
+- **Every error is logged on the SERVER.** Each refusal, failed job and crash (with its traceback)
+  goes to `~/lna/logs/errors.log` there, with the CLIENT and the job's words; `server/lna-server.sh
+  errors` shows the latest ([server/README.md](server/README.md), Logs).
+
+## How it works
+
+```
+CLIENT                                     SERVER
+──────                                     ──────
+Claude Code session
+  └─ lna-client.sh ──ssh, pinned host key──► sshd :22
+       (push code, run jobs, pull results)     └─ forced command: lna-ssh-gate <client>
+                                                    └─ lna-server.py   (127.0.0.1 only, logs every request)
+                                                         └─ lna-job     (allowlisted jobs, argv only, locks, time caps)
+                                                              ├─ Gradle in the CLIENT's bubblewrap box (lna-boxd)
+                                                              └─ emulators and adb, through fixed actions only
+```
+
+The CLIENT finds the SERVER by its SSH **host key**, not its IP address: by the last address that
+worked, by its mDNS name `<server>.local`, or by a scan of the LAN. DHCP address changes don't
+matter.
+
+## Set up
+
+Clone this repository on the SERVER and on every CLIENT. Each side has one installer. It checks the
+tools it needs and offers to install missing ones with the package manager, asks before every change,
+and can be run again at any time. It keeps that machine's answers in `lna.local.conf` at the root of
+the clone (every key: [SETTINGS.md](SETTINGS.md)), and the public keys it uses in `keys/`. Git ignores both: they name your machines, so they
+never leave a machine through the repository ([keys/README.md](keys/README.md)).
+
+The installers do the SSH setup themselves, each after asking: keys, `~/.ssh`, sshd. You copy two
+public key files between the clones by hand.
+
+### Keys: what each installer makes, and what you copy
+
+| file | made by | on | copy it to | what then |
+|---|---|---|---|---|
+| `keys/servers/<server>.pub`: the SERVER's SSH host key, public half | `server/install.sh`, when the file is missing or holds another key (from sshd's `/etc/ssh/ssh_host_ed25519_key.pub`) | SERVER, in its clone | each CLIENT's clone, folder `keys/servers/` | **CLIENT:** `client/install.sh` pins it, so the CLIENT talks only to that SERVER |
+| `~/.ssh/lna_<server>`: the CLIENT's private key | `client/install.sh`, first run (and `rotate-key`) | CLIENT, in `~/.ssh` | **nowhere**: it never leaves the CLIENT | |
+| `~/.ssh/lna_<server>.pub` and `keys/peers/<client>.pub`: the CLIENT's public key (the same key twice) | `client/install.sh`, first run (and `rotate-key`) | CLIENT, `~/.ssh` and its clone | the SERVER's clone, folder `keys/peers/` | **SERVER:** `server/install.sh` shows it and adds it only after you type `y` |
+
+The installers also write two lines you never copy: on the CLIENT the pin in `~/.ssh/known_hosts`
+(alias `<server>-lna`), on the SERVER the accepted key in `~/.ssh/authorized_keys` (ending in
+`lna:<client>`, limited to the LAN and to `lna-ssh-gate`).
+
+- Only `.pub` files are copied. They are public: USB stick, `scp`, a chat message, anything. A file
+  without `.pub` is a private key: never copy it, never put it in `keys/`.
+- Git ignores `keys/` (all but its README): the files name your machines, so they never reach the
+  public repository.
+- Check a copied file on both sides with `ssh-keygen -lf <file>`: it prints the fingerprint, which
+  must be the one the other side's installer printed.
+
+### Step by step, the first time
+
+1. **SERVER:** in the clone, `server/install.sh`. At its end it prints this SERVER's name, address,
+   account and host-key fingerprint, and the line `keys/servers/<server>.pub written`. Check:
+   `ls keys/servers/` shows `<server>.pub`. (No CLIENT is accepted yet; it says so.)
+2. **Copy** `keys/servers/<server>.pub` from the SERVER's clone into the CLIENT's clone, folder
+   `keys/servers/` (make the folder if it is missing). Skipping this works too: step 3 then asks you
+   to confirm the fingerprint from step 1 and writes the file itself.
+3. **CLIENT:** in the clone, `client/install.sh`. It takes the SERVER's name and account from the
+   file of step 2 (without it, it asks), then asks this CLIENT's name (Enter takes its host name) and
+   where the Claude skill goes. It makes the key pair `~/.ssh/lna_<server>` (+ `.pub`), writes
+   `keys/peers/<client>.pub`, pins the SERVER's host key, links `lna-client.sh` and the skill, and
+   ends with the file to copy and the line to paste.
+   Check: `ls keys/peers/` shows `<client>.pub`.
+4. **Copy** `keys/peers/<client>.pub` from the CLIENT's clone into the SERVER's clone, folder
+   `keys/peers/`.
+5. **SERVER:** `server/install.sh` again. It shows `accept CLIENT <client> with key <fingerprint>`:
+   compare the fingerprint with step 3's, type `y`. (Instead of steps 4 and 5: **SERVER:**
+   `server/install.sh add-peer <client>` and paste the line step 3 printed.)
+6. **CLIENT:** `client/install.sh check` ends with `SERVER <server> answers: PONG …`.
+
+Another CLIENT later: steps 2 to 6 on that CLIENT; the SERVER needs nothing new but the `y`.
+
+### When something changes
+
+| what changed | what to do |
+|---|---|
+| a new CLIENT key (a lost laptop; **CLIENT:** `client/install.sh rotate-key`) | copy the new `keys/peers/<client>.pub` into the SERVER's `keys/peers/` (over the old one); **SERVER:** `server/install.sh` shows the old and the new fingerprint, `y` |
+| the SERVER's OS reinstalled (new host key) | [The SERVER's OS reinstalled](#the-servers-os-reinstalled): the new `keys/servers/<server>.pub` to every CLIENT, every CLIENT's `keys/peers/<client>.pub` back to the SERVER |
+| the SERVER got another host name (or lna runs under another account there) | **SERVER:** `server/install.sh` writes `keys/servers/<new name>.pub`. Copy it into each CLIENT's `keys/servers/`; delete the old `<old name>.pub` there and on the SERVER. **CLIENT:** `LNA_SERVER_NAME=<new name> client/install.sh` (add `LNA_USER=<account>` when the account changed): `lna.local.conf` still names the old SERVER, and these replace it there. It makes a new key pair `~/.ssh/lna_<new name>` and asks before replacing `keys/peers/<client>.pub` with it, `y`. Then copy that file to the SERVER and accept it there (steps 4 to 6) |
+| a CLIENT must go | **SERVER:** `server/install.sh remove-peer <client>`, and delete `keys/peers/<client>.pub` there |
+
+A private fork whose `.gitignore` admits `keys/**/*.pub` can carry the keys by git instead: the CLIENT
+installer then commits its key, you push, and `server/install.sh update` on the SERVER pulls it and
+asks.
+
+Requirements: the SERVER runs Linux with systemd, sshd and the Android SDK; the installer adds
+`bubblewrap`, `rsync`, a JDK 17+, `jq` and the rest. A CLIENT needs `bash`, `python3`, `ssh`,
+`rsync`, `nc` and `git` (Linux or macOS; on Windows, WSL).
+
+## Keep it up to date
+
+| where | command | what it does |
+|---|---|---|
+| SERVER | `server/install.sh update` | `git pull --ff-only`, then install again; restarts the server if the code changed |
+| CLIENT | `client/install.sh update` | `git pull --ff-only`, then install again (the links follow the clone) |
+| either | `<side>/install.sh check` | reports every step, changes nothing |
+| CLIENT | `lna-client.sh help \| tail -1` | the commit the SERVER runs, to compare with `git log -1` |
+| CLIENT | `lna-client.sh update --check` | where this clone and the SERVER stand against what is pushed, and whether the SERVER takes `update`; moves nothing |
+| CLIENT | `lna-client.sh --help`, `skill`, `check`, `hook` | for a person: every command; the skill's instructions; the setup check (the skill's hook included); the hook run as Claude Code runs it, with what it would tell a session (like `update`, it may move this clone and the SERVER) |
+| CLIENT | `lna-client.sh update` | this clone, then the SERVER, fast-forward to what is pushed, without the installer: a clone with local changes or unpushed commits is left as it is; the SERVER only with `LNA_REMOTE_UPDATE=on` in its `lna.local.conf`, never while a job runs, and its lna-server restarts when its own code changed (back to the commit before if the new one does not start). Installer changes still need `install.sh update` at that machine. The CLIENT skill runs it once a session, before its first command |
+| SERVER | `server/install.sh setup` | make the AVDs CLIENTs ordered while `avd create` is off, a `y` for each (`check` lists them) |
+
+`check` on a CLIENT also says when the SERVER runs another commit than the clone.
+
+### The SERVER's OS reinstalled
+
+A new OS brings a new SSH host key and an empty `~/.ssh/authorized_keys`, so every CLIENT stops at
+`not found on this network with its known host key`. Before the wipe, keep the SERVER's
+`lna.local.conf` (git ignores it) and, if you want them, `~/lna/logs/` and `~/lna/ws/`. Then:
+
+1. **SERVER:** clone the repository, put `lna.local.conf` back, run `server/install.sh`. Answer `y` to
+   the JDK the CLIENTs' projects pin (17 for most Android projects) and to the sizing it proposes. It
+   writes the new `keys/servers/<server>.pub` and prints its fingerprint.
+2. **SERVER:** create the AVDs here (Android Studio's Device Manager or `avdmanager`), from the system
+   images the CLIENTs' baselines need. Don't copy AVD folders from another machine: a Google Play image
+   whose data was booted elsewhere was seen to trust only that machine's adb key and stay
+   `device unauthorized` here ([server/README.md](server/README.md), Jobs).
+3. **Copy** the new `keys/servers/<server>.pub` into each CLIENT's clone (`keys/servers/`, over the old
+   one), and each CLIENT's `keys/peers/<client>.pub` into the SERVER's clone (`keys/peers/`).
+4. **CLIENT:** `client/install.sh`. It checks that the SERVER shows the key in the copied file, names
+   the old and the new fingerprint, and replaces its pin only if you type `y`. It keeps this CLIENT's
+   key pair.
+5. **SERVER:** `server/install.sh` again: it asks to accept each CLIENT whose file you copied, `y`.
+6. **CLIENT:** `client/install.sh check` ends with `SERVER <name> answers: PONG …`, and
+   `lna-client.sh help | tail -1` names the commit you pushed.
+
+## Who can reach the SERVER
+
+Exactly the CLIENT keys accepted on the SERVER: lines in its `~/.ssh/authorized_keys` that end in
+`lna:<name>` and run `lna-ssh-gate`, each limited to the SERVER's LAN (`from="<lan>/24"`). A key
+gets there only when you type `y` at the SERVER, whether it was found in the SERVER's
+`keys/peers/<name>.pub` (a file you copied there) or pasted to `add-peer`. `server/install.sh check` lists them.
+
+- New CLIENT key (a lost laptop, a key rotated with **CLIENT:** `client/install.sh rotate-key`):
+  copy the new `keys/peers/<name>.pub` into the SERVER's `keys/peers/`; **SERVER:** `server/install.sh`
+  (or `add-peer <name>` with the new line) shows the old and the new fingerprint and asks.
+- Revoke a CLIENT: **SERVER:** `server/install.sh remove-peer <name>`, and delete
+  `keys/peers/<name>.pub` there if you copied it in.
+- The installer touches only lines that run lna's gate. It backs up `authorized_keys` before every
+  change and replaces it in one step.
+
+## Remove it
+
+`clean` first lists what lna set up on that machine and changes nothing. `--apply` does it after you
+type `yes`.
+
+| where | command | removes |
+|---|---|---|
+| SERVER | `server/install.sh clean --apply` | stops the server, lna's emulators and sandboxes; removes the CLIENT key lines (other lines stay), `~/lna` (workspaces, results, logs, token), the sandboxes' `/tmp` folders and `lna.local.conf` |
+| | `… --keep-workspaces` | the same, but keeps `~/lna/ws` |
+| | `… --remove-hold` | also the holders tool, if lna installed it |
+| | `… --remove-ssh-hardening` | also lna's sshd drop-in: password login comes back |
+| CLIENT | `client/install.sh clean --apply` | the links to `lna-client.sh` and the skill, the pinned host key, the address cache, `lna.local.conf` |
+| | `… --remove-key` | also the key pair |
+
+Installed packages and the clone stay. To start over on the SERVER: `server/install.sh clean --apply`,
+then `server/install.sh`. Settings live only in `lna.local.conf`; files of setups made before the
+installers (`~/lna/lna.conf`) are not read.
+
+## Repository layout
+
+```
+server/                       runs on the SERVER
+  install.sh                  set up, update, check, clean; add-peer, remove-peer
+  lna-server.sh               start, stop, restart, status, logs (install.sh calls it)
+  lna-server.py               the request server (127.0.0.1)
+  lna-ssh-gate                forced command for CLIENT keys
+  lna-job                     the only thing that does work: jobs, locks, results
+  lna-boxd                    the per-CLIENT Gradle sandbox
+  lna-netd, lna-emud          a box's or AVD's network of its own: the filter, the AVD's namespace
+  tools/hold                  the holders tool (local-use check), installed by install.sh
+  README.md                   jobs, settings, limits
+  tests/smoke-fake-sdk.sh     lna-job against a fake adb and emulator
+client/                       runs on each CLIENT
+  install.sh                  set up, update, check, clean; rotate-key
+  lna-client.sh               finds the SERVER, pushes code, runs jobs, pulls results
+  CLIENT-SETUP.md             setup, written for the CLIENT's Claude Code session
+  skills/lna-android-remote/  the Claude Code skill CLIENTs use
+  tests/client-test.sh        lna-client.sh against a fake ssh
+lib/lna_setup.py              both installers
+lib/tests/install-test.sh     the installers in a fake home
+keys/README.md                why keys/ stays on each machine (git ignores the rest of keys/)
+keys/peers/<name>.pub         CLIENT public keys (accepted only by a y on the SERVER), local
+keys/servers/<name>.pub       SERVER host keys, so a CLIENT can check what it connects to, local
+lna.local.conf                this machine's settings (written by the installer, not committed)
+SETTINGS.md                   every key of lna.local.conf: default, what it does, when it takes effect
+.claude/                      instructions and notes for Claude Code working on this repo
+```
+
+## Tests
+
+```
+bash server/tests/smoke-fake-sdk.sh    # lna-job: arguments, refusals, bookkeeping, local-use check;
+                                       # cancel and box stop in a real bubblewrap box, push dates via
+                                       # real rsync + rrsync (each skipped, and said so, where missing)
+bash client/tests/client-test.sh       # lna-client.sh: exit codes, pull, shot, settings, edits mid-job
+bash lib/tests/install-test.sh         # both installers, with stub sudo/systemctl/ssh in a fake home
+```
+
+None of them needs a network, a real SDK or root. They don't prove real adb or emulator
+behaviour; what has run for real between two machines is recorded in
+[.claude/knowledge.md](.claude/knowledge.md).
+
+On the SERVER, after `server/install.sh` and with no CLIENT using it, one more test drives `lna-job` against
+the real SDK, an AVD, the box and Gradle (a temp home, no SSH; it needs a network for Gradle):
+
+```
+LNA_REAL_AVD=<avd> LNA_REAL_WRAPPER=<a project with a Gradle 8.8+ wrapper> server/tests/real-sdk.sh
+```
+
+Add `LNA_REAL_APP_APK`, `LNA_REAL_TEST_APK`, `LNA_REAL_RUNNER=<test-pkg>/<runner>`, `LNA_REAL_CLASS` and the
+two Orchestrator APKs (`LNA_REAL_ORCH_APK`, `LNA_REAL_SERVICES_APK`, from the Gradle cache:
+`androidx.test/orchestrator`, `androidx.test.services/test-services`) to run `instrument` and
+`orchestrate` too. The script's header lists every setting.
+
+## Secrets
+
+None are in this repository. Private keys stay in each machine's `~/.ssh`; the server's token stays
+in `~/lna` on the SERVER. Git ignores `keys/` (all but its README), and `.gitignore` keeps key,
+token and per-machine settings files out.
+
+## License
+
+Apache License 2.0: see [LICENSE](LICENSE). Copyright 2026 Rafał Stańczuk and the
+LocalNetworkAndroidAgents contributors ([NOTICE](NOTICE), [AUTHORS](AUTHORS)). A contribution is
+accepted under the same license (section 5 of the license); add your name to AUTHORS with your first
+one. Each source file carries an `SPDX-License-Identifier: Apache-2.0` line; `server/tools/hold` is
+covered by LICENSE as well.

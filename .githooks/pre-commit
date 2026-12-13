@@ -1,0 +1,4 @@
+#!/bin/sh
+# This repository is public: refuse a commit whose staged changes hold what is private on this machine.
+# Turn on once per clone: git config core.hooksPath .githooks
+exec python3 -I -B "$(git rev-parse --show-toplevel)/.claude/hooks/public_guard.py" pre-commit

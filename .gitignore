@@ -1,0 +1,32 @@
+# Personal Claude Code settings and worktrees
+.claude/settings.local.json
+.claude/worktrees/
+
+# Extra private words of this machine for the public-guard hook (public-repo-guard skill)
+.claude/public-guard.local
+
+# Each machine's own inventory; never shared or edited by another machine
+.claude/hosts/
+
+# A py_compile check leaves this behind (lna-server skill)
+__pycache__/
+*.pyc
+
+# Secrets and per-machine settings: they live in ~/lna and ~/.ssh, never here
+server.token
+*.token
+lna.conf
+/lna_*
+id_*
+*.pem
+*.key
+authorized_keys*
+known_hosts*
+
+# This machine's lna setup, written by server/install.sh or client/install.sh
+lna.local.conf
+
+# keys/ holds this machine's public keys (keys/peers: CLIENTs, keys/servers: SERVER host keys).
+# They name your machines, so they stay local: only keys/README.md is in the repository.
+keys/**
+!keys/README.md

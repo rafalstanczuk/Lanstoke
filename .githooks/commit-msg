@@ -1,0 +1,3 @@
+#!/bin/sh
+# This repository is public: refuse a commit message that holds what is private on this machine.
+exec python3 -I -B "$(git rev-parse --show-toplevel)/.claude/hooks/public_guard.py" commit-msg "$1"

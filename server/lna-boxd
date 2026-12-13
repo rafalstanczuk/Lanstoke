@@ -1,0 +1,240 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+"""lna-boxd: supervisor INSIDE a peer's bubblewrap sandbox ("box").
+
+Started by lna-job (never by a peer). Listens on a UNIX socket in the box dir.
+Each connection sends one JSON line {"argv": [...], "cwd": "...", "env": {...}}
+and gets frames back:  b"O"+len+bytes (output)  ...  b"X"+len+b"<exit code>".
+If the caller closes its side (cancel, timeout, a dropped job), the command's
+process group is stopped at once, even while the command prints nothing; a
+caller that only half-closed still gets the X frame once the command is gone.
+{"exit": 1} answers b"BYE!" and keeps that connection open until this process
+exits, so the caller can wait for the box to be really gone.
+Gradle daemons started by commands stay alive inside the box (warm builds)
+until the box has been idle for IDLE seconds; then the box exits and the
+kernel kills everything left in its PID namespace.
+--relay=PORT=PATH (repeatable; a box with a network of its own): 127.0.0.1:PORT inside the box is relayed to the
+UNIX socket PATH outside it (lna-netd's proxy, or a test job's bridge to its AVD's own adb server); a PATH that
+nobody serves just closes the connection.
+"""
+import json
+import os
+import selectors
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+SOCK, IDLE = sys.argv[1], int(sys.argv[2])
+RELAYS = [(int(a.split("=", 2)[1]), a.split("=", 2)[2]) for a in sys.argv[3:] if a.startswith("--relay=")]
+active = 0
+last = time.time()
+lock = threading.Lock()
+
+
+def frame(conn, kind, data):
+    conn.sendall(kind + struct.pack(">I", len(data)) + data)
+
+
+def stop_command(p):
+    """TERM the command's process group, give it up to 10 s, then KILL whatever is left of the group."""
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    p.wait()
+
+
+def pump(conn, p):
+    """Send the command's output to the caller until the command ends; return its exit code.
+    The caller is watched too: when it closes its side, the command is stopped at once."""
+    fd = p.stdout.fileno()
+    sel = selectors.DefaultSelector()
+    sel.register(fd, selectors.EVENT_READ)
+    sel.register(conn, selectors.EVENT_READ)
+    out_open = True
+    try:
+        while out_open or p.poll() is None:
+            for key, _ in sel.select(None if out_open else 1):
+                if key.fileobj is conn:
+                    try:
+                        gone = not conn.recv(4096)     # the caller sends nothing more; b"" = it closed
+                    except OSError:
+                        gone = True
+                    if gone:
+                        stop_command(p)
+                        return p.returncode
+                else:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:                      # output closed; wait for the exit (or the caller)
+                        sel.unregister(fd)
+                        out_open = False
+                        continue
+                    try:
+                        frame(conn, b"O", chunk)
+                    except OSError:                    # the caller is gone
+                        stop_command(p)
+                        return p.returncode
+        return p.returncode
+    finally:
+        sel.close()
+        p.stdout.close()
+
+
+def handle(conn):
+    global active, last
+    try:
+        with conn.makefile("rb") as f:
+            req = json.loads(f.readline() or b"{}")
+        if req.get("ping"):
+            conn.sendall(b"PONG")
+            return
+        if req.get("exit"):                    # sent by lna-job (box stop / remove-peer)
+            conn.sendall(b"BYE!")              # conn stays open: its EOF tells the caller we exited
+            print(f"{time.strftime('%F %T')} box stop requested", flush=True)
+            shutdown()
+        with lock:
+            active += 1
+        try:
+            p = subprocess.Popen(req["argv"], cwd=req["cwd"], env=req["env"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+            rc = pump(conn, p)
+            try:
+                frame(conn, b"X", str(rc).encode())
+            except OSError:
+                pass
+        except Exception as e:  # noqa: BLE001
+            try:
+                frame(conn, b"O", f"box error: {e}\n".encode())
+                frame(conn, b"X", b"127")
+            except OSError:
+                pass
+        finally:
+            with lock:
+                active -= 1
+                last = time.time()
+    finally:
+        conn.close()
+
+
+def others():
+    """Live processes in this box other than its init (pid 1) and this one; zombies don't count."""
+    pids = []
+    for e in os.listdir("/proc"):
+        if e.isdigit() and int(e) not in (1, os.getpid()):
+            try:
+                with open(f"/proc/{e}/stat") as f:
+                    if f.read().rsplit(")", 1)[1].split()[0] != "Z":
+                        pids.append(int(e))
+            except (OSError, IndexError):
+                pass
+    return pids
+
+
+def shutdown():
+    """Stop every process in this box (own PID namespace: kill(-1) reaches only the box), then exit:
+    TERM, up to 10 s for them to end (Gradle daemons stop cleanly), then KILL.
+    Outside a box (a test that runs this file directly) kill(-1) would reach every process of the
+    user: there it only exits."""
+    try:
+        with open("/proc/1/comm") as f:
+            in_box = f.read().strip() == "bwrap"
+    except OSError:
+        in_box = False
+    for sig, wait_s in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)) if in_box else ():
+        try:
+            os.kill(-1, sig)
+        except OSError:
+            pass
+        end = time.time() + wait_s
+        while others() and time.time() < end:
+            time.sleep(0.2)
+    os._exit(0)
+
+
+def relay_pump(src, dst):
+    clean = False
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                clean = True
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    try:
+        if clean:
+            dst.shutdown(socket.SHUT_WR)
+        else:
+            src.shutdown(socket.SHUT_RDWR)
+            dst.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def relay_one(conn, path):
+    up = socket.socket(socket.AF_UNIX)
+    try:
+        up.connect(path)
+    except OSError:
+        conn.close()
+        up.close()
+        return
+    t = threading.Thread(target=relay_pump, args=(up, conn), daemon=True)
+    t.start()
+    relay_pump(conn, up)
+    t.join()
+    conn.close()
+    up.close()
+
+
+def relay(port, path):
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port))
+    srv.listen(64)
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=relay_one, args=(conn, path), daemon=True).start()
+
+
+def main():
+    for port, path in RELAYS:
+        threading.Thread(target=relay, args=(port, path), daemon=True).start()
+    try:
+        os.unlink(SOCK)
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(SOCK)
+    os.chmod(SOCK, 0o600)
+    srv.listen(8)
+    srv.settimeout(30)
+    print(f"{time.strftime('%F %T')} box up pid={os.getpid()} idle={IDLE}s"
+          + "".join(f" relay 127.0.0.1:{port}->{path}" for port, path in RELAYS), flush=True)
+    while True:
+        try:
+            conn, _ = srv.accept()
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+        except socket.timeout:
+            with lock:
+                if active == 0 and time.time() - last > IDLE:
+                    print(f"{time.strftime('%F %T')} box idle, exiting (daemons stop with it)", flush=True)
+                    shutdown()
+
+
+if __name__ == "__main__":
+    main()

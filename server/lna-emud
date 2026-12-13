@@ -1,0 +1,231 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+"""lna-emud: runs INSIDE an AVD's own network namespace (S-3), started by lna-job through lna-netd and bwrap:
+
+    lna-emud <dir> <adb> -- <emulator argv...>
+
+<dir> is the AVD's run folder: lna-netd serves net.sock (its HTTP proxy) and dns.sock there.
+1. Starts the AVD's own adb server on <dir>/adb.sock (a UNIX socket, never TCP), without mDNS and refusing
+   kill-server; the namespace has no USB devices and no other emulator, so it sees only this AVD.
+2. Relays, inside the namespace: 127.0.0.1:5037 -> adb.sock (the emulator announces itself there),
+   127.0.0.1:3128 -> net.sock (the emulator's -http-proxy, which carries the guest's TCP), and DNS on
+   127.0.0.53:53 -> dns.sock (the emulator's -dns-server). Nothing in the namespace reaches this host's own
+   loopback or LAN: the guest's 10.0.2.2 is the namespace's loopback.
+3. Serves <dir>/ctl.sock for lna-job: one line, one of the fixed words `kill`, `finger touch <1-10>`,
+   `finger remove`, run on the emulator console inside the namespace (`adb emu` reaches the console from the
+   client's side, which cannot get in here); the answer is the console's reply.
+4. Writes <dir>/ready once adb.sock answers, makes <dir> read-only (so no adb client can ever start a server
+   of its own on that path outside the namespace), then runs the emulator and exits with its code.
+"""
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+ADB_PORT, PROXY_PORT, DNS_ADDR = 5037, 3128, ("127.0.0.53", 53)
+CTL_WORDS = re.compile(r"(kill|finger touch ([1-9]|10)|finger remove)")
+
+
+def pump(src, dst):
+    """Copy src to dst. At src's end pass it on as a half-close, so dst's answer still comes back (a client
+    may send its request and shut its writing side before it reads); on an error end both ways."""
+    clean = False
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                clean = True
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    try:
+        if clean:
+            dst.shutdown(socket.SHUT_WR)
+        else:
+            for s in (src, dst):
+                s.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def bridge(a, b):
+    t = threading.Thread(target=pump, args=(b, a), daemon=True)
+    t.start()
+    pump(a, b)
+    t.join()
+    a.close()
+    b.close()
+
+
+def tcp_relay(port, path):
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port))
+    srv.listen(64)
+
+    def serve():
+        while True:
+            conn, _ = srv.accept()
+            up = socket.socket(socket.AF_UNIX)
+            try:
+                up.connect(path)
+            except OSError:
+                conn.close()
+                up.close()
+                continue
+            threading.Thread(target=bridge, args=(conn, up), daemon=True).start()
+    threading.Thread(target=serve, daemon=True).start()
+
+
+def dns_relay(path):
+    """UDP queries on 127.0.0.53:53 -> dns.sock, one stream connection each (2-byte length framing)."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(DNS_ADDR)
+
+    def one(query, client):
+        try:
+            with socket.socket(socket.AF_UNIX) as up:
+                up.settimeout(10)
+                up.connect(path)
+                up.sendall(struct.pack(">H", len(query)) + query)
+                head = up.recv(2, socket.MSG_WAITALL)
+                if len(head) == 2:
+                    answer = up.recv(struct.unpack(">H", head)[0], socket.MSG_WAITALL)
+                    srv.sendto(answer, client)
+        except OSError:
+            pass
+
+    def serve():
+        while True:
+            query, client = srv.recvfrom(4096)
+            threading.Thread(target=one, args=(query, client), daemon=True).start()
+    threading.Thread(target=serve, daemon=True).start()
+
+
+def console(port, command):
+    """Run one console command; return the console's reply (its last line: OK... or KO...)."""
+    try:
+        token = open(os.path.expanduser("~/.emulator_console_auth_token")).read().strip()
+    except OSError:
+        token = ""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        f = s.makefile("rwb")
+
+        def until_status():
+            lines = []
+            while True:
+                line = f.readline()
+                if not line:
+                    return lines
+                line = line.decode(errors="replace").rstrip("\r\n")
+                lines.append(line)
+                if line.startswith(("OK", "KO")):
+                    return lines
+        banner = until_status()
+        if token and any("Authentication required" in l for l in banner):
+            f.write(f"auth {token}\r\n".encode())
+            f.flush()
+            if not (until_status() or ["KO"])[-1].startswith("OK"):
+                return "KO: console authentication failed"
+        f.write(f"{command}\r\n".encode())
+        f.flush()
+        reply = until_status()
+        return reply[-1] if reply else "OK: (the console closed)"
+
+
+def ctl_server(path, port):
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(path)
+    os.chmod(path, 0o600)
+    srv.listen(8)
+
+    def one(conn):
+        with conn:
+            try:
+                conn.settimeout(30)
+                word = conn.makefile("rb").readline().decode(errors="replace").strip()
+                if not CTL_WORDS.fullmatch(word):
+                    conn.sendall(b"KO: not a word lna-emud takes\n")
+                    return
+                conn.sendall((console(port, word) + "\n").encode())
+            except OSError as e:
+                try:
+                    conn.sendall(f"KO: {e}\n".encode())
+                except OSError:
+                    pass
+
+    def serve():
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=one, args=(conn,), daemon=True).start()
+    threading.Thread(target=serve, daemon=True).start()
+
+
+def adb_answers(path):
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(3)
+            s.connect(path)
+            s.sendall(b"000chost:version")
+            return s.recv(4) == b"OKAY"
+    except OSError:
+        return False
+
+
+def main(argv):
+    if len(argv) < 4 or argv[2] != "--":
+        print("usage: lna-emud <dir> <adb> -- <emulator argv...>", file=sys.stderr)
+        return 2
+    d, adb, cmd = argv[0], argv[1], argv[3:]
+    try:
+        port = int(cmd[cmd.index("-port") + 1])
+    except (ValueError, IndexError):
+        print("lna-emud: the emulator's argv has no -port N", file=sys.stderr)
+        return 2
+    sock = os.path.join(d, "adb.sock")
+    tmp = d.rstrip("/") + ".tmp"                 # the adb server's log; outside <dir>, which turns read-only
+    os.makedirs(tmp, mode=0o700, exist_ok=True)
+    env = {**os.environ, "ADB_MDNS": "0", "ADB_REJECT_KILL_SERVER": "1", "TMPDIR": tmp}
+    env.pop("ADB_SERVER_SOCKET", None)
+    server = subprocess.Popen([adb, "-L", f"localfilesystem:{sock}", "server", "nodaemon"], env=env,
+                              stdin=subprocess.DEVNULL, stdout=open(os.path.join(tmp, "adb-server.log"), "a"),
+                              stderr=subprocess.STDOUT)
+    for _ in range(100):
+        if os.path.exists(sock) and adb_answers(sock):
+            break
+        if server.poll() is not None:
+            print(f"lna-emud: the AVD's adb server exited ({server.returncode}); see {tmp}/adb-server.log",
+                  file=sys.stderr, flush=True)
+            return 70
+        time.sleep(0.1)
+    else:
+        print("lna-emud: the AVD's adb server did not answer in 10 s", file=sys.stderr, flush=True)
+        server.kill()
+        return 70
+    tcp_relay(ADB_PORT, sock)
+    tcp_relay(PROXY_PORT, os.path.join(d, "net.sock"))
+    dns_relay(os.path.join(d, "dns.sock"))
+    ctl_server(os.path.join(d, "ctl.sock"), port)
+    with open(os.path.join(d, "ready"), "w") as f:
+        f.write(f"{os.getpid()}\n")
+    os.chmod(d, 0o500)
+    print(f"{time.strftime('%F %T')} lna-emud: adb server on {sock}, relays up; starting the emulator", flush=True)
+    emu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+    rc = emu.wait()
+    server.terminate()
+    try:
+        server.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        server.kill()
+    print(f"{time.strftime('%F %T')} lna-emud: the emulator exited {rc}", flush=True)
+    return rc if rc >= 0 else 128 - rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

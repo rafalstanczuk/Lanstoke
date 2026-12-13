@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# ─────────────────────────────────────────────────────────────────────────────
+# hold — tell every Claude session on this machine what you are using.
+#
+# Some resources here cannot be shared in parallel: an Android emulator (AVD)
+# and the adb device it exposes, a camera (/dev/videoN), a Gradle build chain.
+# A HOLDER is a file in ~/.claude/holders/ naming the session that uses one, its
+# project and why. Every session reads them (SessionStart brief, and the
+# PreToolUse guard in ~/.claude/hooks/holders.sh refuses another session's use).
+#
+#   hold list                          what is held or busy, and by whom
+#   hold take <resource> <purpose>     announce that this session uses it
+#   hold release <resource> | --all    stop announcing (do it when you are done)
+#   hold who <resource>                the live holder or busy owner, or nothing
+#
+# Resources: avd:<name>   adb:<serial>   camera:/dev/videoN   gradle
+#
+# A holder whose session has exited is stale and is ignored and removed. Busy
+# resources are also DISCOVERED without any holder: a running emulator, an open
+# camera or a running Gradle chain is attributed to the session whose process
+# tree started it. So `hold list` is right even for sessions that never ran it.
+# ─────────────────────────────────────────────────────────────────────────────
+set -uo pipefail
+
+DIR="${HOLDERS_DIR:-$HOME/.claude/holders}"
+SESS_DIR="$HOME/.claude/sessions"
+ADB="${ADB:-$(command -v adb || echo "$HOME/Android/Sdk/platform-tools/adb")}"
+mkdir -p "$DIR" 2>/dev/null || true
+
+me_sid="${HOLD_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}"
+me_pid="${HOLD_PID:-${CLAUDE_PID:-}}"
+
+file_for() { printf '%s/%s.json' "$DIR" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"; }
+
+# A session is live when its pid exists AND Claude's own registry still maps
+# that pid to the same session id (guards against pid reuse).
+session_live() { # <pid> <sessionId>
+  [ -n "$1" ] && [ -d "/proc/$1" ] && [ -f "$SESS_DIR/$1.json" ] &&
+    [ "$(jq -r '.sessionId // empty' "$SESS_DIR/$1.json" 2>/dev/null)" = "$2" ]
+}
+
+# The Claude session whose process tree contains <pid>: "pid sessionId cwd".
+owner_of_pid() {
+  local p="$1" i
+  for i in $(seq 1 30); do
+    [ -z "$p" ] || [ "$p" -le 1 ] 2>/dev/null && return 1
+    if [ -f "$SESS_DIR/$p.json" ]; then
+      jq -r '"\(.pid) \(.sessionId) \(.cwd)"' "$SESS_DIR/$p.json" 2>/dev/null && return 0
+    fi
+    p="$(awk '{print $4}' "/proc/$p/stat" 2>/dev/null)"
+  done
+  return 1
+}
+
+# Live holders, one per line: resource|sessionId|pid|cwd|purpose|since. Stale ones are deleted.
+live_holders() {
+  local f r sid pid
+  for f in "$DIR"/*.json; do
+    [ -e "$f" ] || continue
+    IFS='|' read -r r sid pid < <(jq -r '"\(.resource)|\(.sessionId)|\(.pid)"' "$f" 2>/dev/null) || continue
+    if session_live "$pid" "$sid"; then
+      jq -r '"\(.resource)|\(.sessionId)|\(.pid)|\(.cwd)|\(.purpose)|\(.since)"' "$f"
+    else
+      rm -f "$f"
+    fi
+  done
+}
+
+# Busy resources found by looking, one per line: resource|sessionId|pid|cwd|what.
+discovered() {
+  local q args avd port o pid sid cwd dev users u
+  for q in $(pgrep -f '[q]emu-system' 2>/dev/null); do
+    args="$(tr '\0' ' ' < "/proc/$q/cmdline" 2>/dev/null)"
+    avd="$(printf '%s' "$args" | grep -oE -- '-avd [^ ]+' | cut -d' ' -f2)"
+    port="$(printf '%s' "$args" | grep -oE -- '-port [0-9]+' | cut -d' ' -f2)"
+    [ -n "$avd" ] || continue
+    if o="$(owner_of_pid "$q")"; then read -r pid sid cwd <<<"$o"; else pid=""; sid="unknown"; cwd="?"; fi
+    echo "avd:$avd|$sid|$pid|$cwd|emulator qemu pid $q${port:+ on emulator-$port}"
+    [ -n "$port" ] && echo "adb:emulator-$port|$sid|$pid|$cwd|emulator $avd"
+  done
+  for q in $(pgrep -f 'org[.]gradle[.]appname=gradle[w]' 2>/dev/null); do
+    if o="$(owner_of_pid "$q")"; then read -r pid sid cwd <<<"$o"; else pid=""; sid="unknown"; cwd="$(readlink "/proc/$q/cwd" 2>/dev/null)"; fi
+    echo "gradle|$sid|$pid|$cwd|gradle chain pid $q in $(readlink "/proc/$q/cwd" 2>/dev/null)"
+  done
+  for dev in /dev/video*; do
+    [ -e "$dev" ] || continue
+    users="$(fuser "$dev" 2>/dev/null)"
+    for u in $users; do
+      if o="$(owner_of_pid "$u")"; then read -r pid sid cwd <<<"$o"; else pid=""; sid="unknown"; cwd="?"; fi
+      echo "camera:$dev|$sid|$pid|$cwd|opened by pid $u ($(tr '\0' ' ' < "/proc/$u/cmdline" 2>/dev/null | cut -c1-40))"
+    done
+  done
+}
+
+# Who has <resource>, other than this session? Prints one line, exit 0 if someone.
+who() {
+  local res="$1" line sid
+  while IFS= read -r line; do
+    sid="$(cut -d'|' -f2 <<<"$line")"
+    [ "$(cut -d'|' -f1 <<<"$line")" = "$res" ] || continue
+    [ -n "$me_sid" ] && [ "$sid" = "$me_sid" ] && continue
+    echo "$line"; return 0
+  done < <(live_holders; discovered)
+  return 1
+}
+
+project_of() { basename "${1:-?}"; }
+
+case "${1:-list}" in
+  take)
+    res="${2:?usage: hold take <resource> <purpose>}"; purpose="${3:-}"
+    [ -n "$me_sid" ] && [ -n "$me_pid" ] || { echo "hold: no CLAUDE_CODE_SESSION_ID/CLAUDE_PID; run it from a Claude session" >&2; exit 2; }
+    if other="$(who "$res")"; then
+      IFS='|' read -r _ sid _ cwd what since <<<"$other"
+      echo "hold: $res is in use by session ${sid:0:8} ($(project_of "$cwd")): $what" >&2; exit 1
+    fi
+    jq -n --arg r "$res" --arg s "$me_sid" --arg p "$me_pid" --arg c "$PWD" --arg w "$purpose" \
+      '{resource:$r, sessionId:$s, pid:($p|tonumber), cwd:$c, purpose:$w, since:(now|todate)}' > "$(file_for "$res")"
+    echo "hold: $res is now held by session ${me_sid:0:8} ($(project_of "$PWD"))" ;;
+  release)
+    target="${2:?usage: hold release <resource>|--all}"
+    for f in "$DIR"/*.json; do
+      [ -e "$f" ] || continue
+      [ "$(jq -r '.sessionId' "$f" 2>/dev/null)" = "$me_sid" ] || continue
+      if [ "$target" = "--all" ] || [ "$(jq -r '.resource' "$f")" = "$target" ]; then
+        echo "hold: released $(jq -r '.resource' "$f")"; rm -f "$f"
+      fi
+    done ;;
+  who)
+    who "${2:?usage: hold who <resource>}" || true ;;
+  list)
+    found=0
+    while IFS='|' read -r r sid pid cwd what since; do
+      [ -n "$r" ] || continue; found=1
+      mine=""; [ "$sid" = "$me_sid" ] && mine=" (this session)"
+      printf '%-28s session %s%s  %s  — %s%s\n' "$r" "${sid:0:8}" "$mine" "$(project_of "$cwd")" "$what" "${since:+  since $since}"
+    done < <(live_holders | awk -F'|' '{print $1"|"$2"|"$3"|"$4"|HELD: "$5"|"$6}'; discovered)
+    [ "$found" -eq 1 ] || echo "nothing held or busy"
+    if [ -x "$ADB" ]; then "$ADB" devices 2>/dev/null | awk 'NR>1 && NF {print "adb device online: "$1" ("$2")"}'; fi ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

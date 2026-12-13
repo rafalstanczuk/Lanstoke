@@ -1,0 +1,469 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+"""Emulators: the AVDs here, their state, start and stop (cold, -read-only), the peer's own."""
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import time
+from pathlib import Path
+
+from . import settings, avds, box, host, jobio, locks
+
+
+# ----------------------------------------------------------------- emulators
+def avd_names():
+    r = jobio.run([settings.EMULATOR, "-list-avds"])
+    return [l.strip() for l in r.stdout.splitlines() if l.strip() and not l.startswith("INFO")]
+
+
+def emu_state(avd):
+    f = settings.EMUS / f"{avd}.json"
+    if not f.exists():
+        return None
+    d = json.loads(f.read_text())
+    try:
+        os.kill(d["pid"], 0)
+        return d
+    except OSError:
+        f.unlink(missing_ok=True)
+        if d.get("adb"):
+            clear_run_dir(avd)          # its namespace is gone: lna-emud's folder (read-only) with it
+        return None
+
+
+def port_busy(port):
+    """True when something on this host already listens on 127.0.0.1:<port>."""
+    with socket.socket() as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def emu_save(avd, d):
+    (settings.EMUS / f"{avd}.json").write_text(json.dumps(d))
+
+
+def emu_touch(avd):
+    d = emu_state(avd)
+    if d:
+        d["last_used"] = time.time()
+        emu_save(avd, d)
+
+
+GPU_MODES = ("swiftshader_indirect", "swiftshader")    # software rendering only: no host GPU or window here
+
+
+def props(path):
+    """KEY=VALUE lines of a .properties or .ini file, {} when it cannot be read."""
+    out = {}
+    try:
+        for line in Path(path).read_text(errors="replace").splitlines():
+            k, sep, v = line.partition("=")
+            if sep:
+                out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def emulator_version():
+    return props(settings.SDK / "emulator" / "source.properties").get("Pkg.Revision", "unknown")
+
+
+def avd_home():
+    return Path(settings.CONF["ANDROID_AVD_HOME"] or os.environ.get("ANDROID_AVD_HOME")
+                or Path(os.environ.get("ANDROID_USER_HOME") or settings.HOME / ".android") / "avd")
+
+
+def avd_dir(avd):
+    """The AVD's folder: its .ini's path= when that is a folder, else <AVD home>/<avd>.avd."""
+    ini = props(avd_home() / f"{avd}.ini")
+    return Path(ini["path"]) if ini.get("path") and Path(ini["path"]).is_dir() else avd_home() / f"{avd}.avd"
+
+
+def avd_image(avd):
+    """'<api>/<tag>/<abi> r<revision>' of the AVD's system image (its .ini, config.ini and the image's
+    source.properties), or '' when they cannot be read."""
+    d = avd_dir(avd)
+    sysdir = props(d / "config.ini").get("image.sysdir.1", "").strip("/")
+    if not sysdir or ".." in sysdir.split("/"):
+        return ""
+    rev = props(settings.SDK / sysdir / "source.properties").get("Pkg.Revision", "?")
+    return f"{sysdir.removeprefix('system-images/')} r{rev}"
+
+
+def check_avd(avd):
+    if not settings.WORD.match(avd):
+        raise jobio.Refuse("bad avd name")
+    if avd not in avd_names():
+        raise jobio.Refuse(f"avd '{avd}' not on {settings.HOST} (see: avd list)")
+
+
+PROC = Path("/proc")
+
+
+def avd_emulator_pid(avd):
+    """The pid of an emulator process running <avd> on this host, whoever started it (Android Studio, a
+    terminal, lna), or ''. Read from /proc, so it holds without the holders tool."""
+    for p in PROC.iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            argv = [a.decode(errors="replace") for a in (p / "cmdline").read_bytes().split(b"\0")]
+        except OSError:
+            continue
+        if not argv or not (os.path.basename(argv[0]).startswith("qemu-system") or os.path.basename(argv[0]) == "emulator"):
+            continue
+        if f"@{avd}" in argv or any(a == "-avd" and b == avd for a, b in zip(argv, argv[1:])):
+            return p.name
+    return ""
+
+
+def ensure_emu_memory(avd=None):
+    """An emulator needs LNA_EMU_MIN_MB available, or its AVD's own RAM + 1 GB when that is more. This
+    peer's idle box (warm Gradle + Kotlin daemons) is stopped to make room; a box that is building right
+    now is left alone, and the start refused."""
+    need = avds.avd_run_mb(avd) if avd else int(settings.CONF["LNA_EMU_MIN_MB"])
+    if host.mem_avail_mb() >= need:
+        return
+    building = settings.PEER in locks.building_peers()
+    if not building and box.box_stop() is not False:   # None: still exiting; the wait below covers it
+        for _ in range(15):
+            time.sleep(1)
+            if host.mem_avail_mb() >= need:
+                break
+        jobio.say(f"stopped your idle box to free memory for the emulator ({host.mem_avail_mb()} MB available now)")
+    if host.mem_avail_mb() < need:
+        raise jobio.Refuse(f"low memory on {settings.HOST}: {host.mem_avail_mb()} MB available, an emulator "
+                     + (f"of avd {avd} " if avd else "") + f"needs {need} MB")
+
+
+AUTH_WAIT_S = 120        # a device "unauthorized" this long never accepts this host's adb key
+
+
+# ----------------------------------------------------------------- an AVD's network of its own (S-3)
+def run_dir(avd):
+    """lna-emud's folder for a running AVD: adb.sock (its own adb server), ctl.sock (its console words),
+    net.sock and dns.sock (lna-netd), ready. Read-only once ready; <dir>.tmp holds the adb server's log."""
+    return settings.EMUS / f"{avd}.d"
+
+
+def clear_run_dir(avd):
+    for d in (run_dir(avd), Path(f"{run_dir(avd)}.tmp")):
+        if d.exists():
+            os.chmod(d, 0o700)
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def state_of_serial(serial):
+    for f in settings.EMUS.glob("*.json"):
+        d = emu_state(f.stem)
+        if d and d.get("serial") == serial:
+            return d
+    return None
+
+
+FAIL_LINE = re.compile(r"^(?:(?:ERROR|FATAL)\s*\|\s*(.+)|(bwrap: .+)|(?:\S+ \S+ )?(lna-emud: .+))$")
+
+
+def start_failure(avd, log_from):
+    """Why an emulator exited while avd start waited for it, from its log since this start: the emulator's
+    ERROR and FATAL lines, bwrap's and lna-emud's own (BACKLOG L-13), and for a cause lna knows, who fixes
+    it and how. '' when the log says nothing."""
+    try:
+        with open(settings.LOGS / f"emu-{avd}.log", "rb") as f:
+            f.seek(log_from)
+            text = f.read(2_000_000).decode(errors="replace")
+    except OSError:
+        return ""
+    found = []
+    for line in text.splitlines():
+        m = FAIL_LINE.match(line.strip())
+        why = m and next(g for g in m.groups() if g)
+        if why and "relays up; starting the emulator" not in why and "the emulator exited" not in why \
+                and why not in found:
+            found.append(why)
+    out = f": {'; '.join(found)[-400:]}" if found else ""
+    if m := re.search(r"unknown skin name '([^']*)'", text):
+        # an AVD made in Android Studio names a skin folder (its SDK's skins/<name>); a headless AVD needs it too
+        name, path = m.group(1), props(avd_dir(avd) / "config.ini").get("skin.path", "")
+        ours = settings.SDK / "skins" / name
+        out += (f". Its config.ini names the skin {name}" + (f" at {path}, which is not on {settings.HOST}" if path else "")
+                + (f" ({ours} is: set skin.path to it in that config.ini)" if ours.is_dir() and str(ours) != path else "")
+                + f". Only {settings.HOST}'s user can fix that AVD: in Android Studio's Device Manager, edit it, pick a"
+                f" skin or none, save; or correct skin.path in its config.ini. Meanwhile use another AVD from avd list")
+    return out
+
+
+def own_ready(d):
+    """An AVD's own adb socket may be used: lna-emud wrote ready and made the folder read-only. Before that, or
+    once the server is gone and the folder writable, an adb client would start a server of its own on that path,
+    outside the namespace, and that one would see every device of this host."""
+    sock = Path(d["adb"])
+    try:
+        return ((sock.parent / "ready").exists() and stat.S_IMODE(os.stat(sock.parent).st_mode) == 0o500
+                and stat.S_ISSOCK(os.stat(sock).st_mode))
+    except OSError:
+        return False
+
+
+def adb_argv(serial, *a):
+    """adb for one of lna's emulators: its own adb server when it runs in a network of its own, else this
+    host's (one started before LNA_NETWORK=own). Refused when no AVD of lna runs as that serial any more:
+    an AVD of its own network leaves its port free on this host, where another emulator (the SERVER user's)
+    may take the same serial. Refused too while its own server is not ready (see own_ready)."""
+    d = state_of_serial(serial)
+    if not d:
+        raise jobio.Refuse(f"no AVD of lna runs as {serial} (any more): it stopped; avd start it again")
+    if d.get("adb"):
+        if not own_ready(d):
+            raise jobio.Refuse(f"avd {d['avd']}: its own adb server is not ready, or gone; avd stop {d['avd']}, "
+                               f"then avd start {d['avd']}")
+        return [settings.ADB, "-L", f"localfilesystem:{d['adb']}", "-s", serial, *a]
+    return [settings.ADB, "-s", serial, *a]
+
+
+def console(serial, word):
+    """A console word (kill, finger touch N, finger remove): through lna-emud's ctl.sock for an AVD in a network
+    of its own (adb emu reaches the console from the client's side, which cannot get in), else adb emu.
+    Returns (rc, reply)."""
+    d = state_of_serial(serial)
+    if not d:
+        return 1, f"KO: no AVD of lna runs as {serial}"
+    if d.get("ctl"):
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(30)
+                s.connect(d["ctl"])
+                s.sendall((word + "\n").encode())
+                out = s.makefile().readline().strip()
+            return (0 if out.startswith("OK") else 1), out
+        except OSError as e:
+            return 1, f"KO: {e}"
+    r = jobio.run([settings.ADB, "-s", serial, "emu", *word.split()], timeout=20)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def adb_state(serial):
+    """The serial's state in `adb devices` (device, offline, unauthorized, ...), or '' when it is not listed
+    (an AVD of its own network: also while its own adb server is not ready)."""
+    d = state_of_serial(serial)
+    if not d:
+        return ""
+    if d.get("adb"):
+        if not own_ready(d):
+            return ""
+        argv = [settings.ADB, "-L", f"localfilesystem:{d['adb']}", "devices"]
+    else:
+        argv = [settings.ADB, "devices"]
+    try:
+        r = jobio.run(argv, timeout=15)
+    except subprocess.TimeoutExpired:
+        return ""
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == serial:
+            return parts[1]
+    return ""
+
+
+def emu_start(avd, quiet=False, gpu=None, change=None):
+    """Start (or reuse) an emulator for this peer; return its serial. gpu: a mode from GPU_MODES that the
+    caller asked for (None: the default for a new start, anything for a running one). change: a new start
+    that changes the AVD for good, only for an AVD its setting in CHANGES lists and no emulator runs:
+    'wipe' boots -read-only with -wipe-data after removing the snapshots (avd wipe); 'uninstall' boots
+    writable, without -read-only, for avd_uninstall to remove an app from the stored data."""
+    check_avd(avd)
+    if change and avd in avds.created_avds() and avds.created_by(avd) not in (settings.PEER, "") and settings.PEER != "local" \
+            and avd not in [n for n in re.split(r"[\s,]+", settings.CONF[avds.CHANGES[change]]) if n]:
+        raise jobio.Refuse(f"avd {avd} was made for {avds.created_by(avd)} (avd create): only that CLIENT changes it for good")
+    if change and avd not in avds.change_list(change):
+        raise jobio.Refuse(f"avd {avd} may not be changed by avd {change} from a CLIENT: {settings.HOST}'s user lists the AVDs "
+                     f"that may in {avds.CHANGES[change]} (lna.local.conf)" + ("; none are listed" if not avds.change_list(change) else ""))
+    with locks.Lock("emus", wait_s=60):
+        d = emu_state(avd)
+        if d and d.get("change"):
+            raise jobio.Refuse(f"busy: {settings.HOST}/avd:{avd} is being changed for good (avd {d['change']}, asked by {d['peer']}); "
+                         f"it stops when that ends")
+        if d and change:
+            raise jobio.Refuse(f"avd {avd} is running for you: avd stop {avd} first, then avd {change} {avd}" if d["peer"] == settings.PEER
+                         else f"busy: {settings.HOST}/avd:{avd} in use by {d['peer']}")
+        if d:
+            if d["peer"] != settings.PEER:
+                raise jobio.Refuse(f"busy: {settings.HOST}/avd:{avd} in use by {d['peer']}")
+            if gpu and d.get("gpu", GPU_MODES[0]) != gpu:
+                raise jobio.Refuse(f"avd {avd} runs with gpu={d.get('gpu', GPU_MODES[0])}; avd stop {avd} first, "
+                             f"then avd start {avd} gpu={gpu}")
+            emu_touch(avd)
+            if not quiet:
+                jobio.say(f"avd {avd} already running as {d['serial']}")
+            return d["serial"]
+        who = locks.local_user(f"avd:{avd}")       # lna does not run this AVD, so any use is local
+        if who:
+            raise jobio.Refuse(f"busy: {settings.HOST}/avd:{avd} in local use: {who}")
+        if change and (pid := avd_emulator_pid(avd)):
+            raise jobio.Refuse(f"busy: {settings.HOST}/avd:{avd} runs outside lna (emulator pid {pid}); an AVD is never changed "
+                         f"for good under a running emulator")
+        running = [r for r in (emu_state(f.stem) for f in settings.EMUS.glob("*.json")) if r]
+        if len(running) >= int(settings.CONF["LNA_MAX_EMUS"]):
+            raise jobio.Refuse(f"busy: {settings.HOST} already runs {len(running)} emulator(s) (max {settings.CONF['LNA_MAX_EMUS']}): "
+                         + ", ".join(f"{r['avd']}({r['peer']})" for r in running))
+        ensure_emu_memory(avd)
+        used = {r["port"] for r in running}
+        # skip ports lna's own emulators use, and any a local emulator listens on (console or adb port)
+        port = next((p for p in range(5554, 5586, 2)
+                     if p not in used and not port_busy(p) and not port_busy(p + 1)), None)
+        if port is None:
+            raise jobio.Refuse(f"busy: {settings.HOST} has no free emulator port (5554-5584)")
+        own = box.net_own()
+        if not own:
+            # adb writes this host's key (~/.android/adbkey) on its first start: have it before the AVD boots
+            # (an AVD's own adb server, with the same HOME, does that itself)
+            jobio.run([settings.ADB, "start-server"], timeout=30)
+        if change == "wipe":
+            # Device Manager's Wipe Data: the snapshots go, then the emulator's -wipe-data resets the data,
+            # cache and encryption key images (it does so even together with -read-only)
+            avds.change_log(avd, "wipe")
+            avds.remove_snapshots(avd)
+        log_path = settings.LOGS / f"emu-{avd}.log"
+        log_from = log_path.stat().st_size if log_path.exists() else 0     # this start's lines begin here
+        log = open(log_path, "a")
+        argv = ([settings.EMULATOR, "-avd", avd, "-port", str(port), "-no-window", "-no-audio",
+                 "-no-boot-anim", "-gpu", gpu or GPU_MODES[0]]
+                + ([] if change == "uninstall" else ["-read-only"])
+                # cold: a -read-only AVD failed to load its snapshot on both machines tried,
+                # and each failed load is written into the snapshot's own snapshot.pb
+                + ["-no-snapshot-save", "-no-snapshot-load"] + (["-wipe-data"] if change == "wipe" else []))
+        net = {}
+        if own:
+            # S-3: a network namespace of its own (lna-emud inside: its own adb server, relays), the guest's
+            # TCP through -http-proxy and its DNS to lna-netd outside: public addresses only, never this host's
+            # loopback (10.0.2.2), its adb server or the LAN
+            clear_run_dir(avd)
+            rd = run_dir(avd)
+            rd.mkdir(mode=0o700, parents=True)
+            argv = ["/usr/bin/python3", "-I", str(settings.HERE / "lna-netd"), str(rd / "net.sock"),
+                    str(settings.LOGS / f"net-avd-{avd}.log"), f"avd {avd} ({settings.PEER})", "--dns", str(rd / "dns.sock"),
+                    "--", "bwrap", *box.AVD_NS,
+                    "/usr/bin/python3", "-I", str(settings.HERE / "lna-emud"), str(rd), settings.ADB, "--",
+                    *argv, "-http-proxy", box.PROXY_URL, "-dns-server", "127.0.0.53"]
+            net = {"net": "own", "adb": str(rd / "adb.sock"), "ctl": str(rd / "ctl.sock")}
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=settings.env_base,
+                             start_new_session=True)
+        serial = f"emulator-{port}"
+        emu_save(avd, {"avd": avd, "peer": settings.PEER, "pid": p.pid, "port": port, "serial": serial,
+                       "gpu": gpu or GPU_MODES[0], "started": time.time(), "last_used": time.time(), **net,
+                       **({"change": change} if change else {})})
+    wiped = f" ({avd}'s data was wiped at its launch)" if change == "wipe" else ""
+    jobio.say(f"wiping avd {avd}: its snapshots are removed, its data reset at launch; booting it once as {serial} to "
+        f"check it ..." if change == "wipe" else
+        f"booting avd {avd} writable, once, as {serial}: what changes in it now stays ..." if change == "uninstall" else
+        f"starting avd {avd} as {serial} (headless, -read-only, cold: its disk images and snapshots stay "
+        f"unchanged) ..." + ("" if not own else " In a network of its own: the app reaches public addresses only "
+                             "(through lna's filter), never this host or its LAN."))
+    t0, unauth_since = time.time(), None
+    while time.time() - t0 < 600:
+        if p.poll() is not None:
+            (settings.EMUS / f"{avd}.json").unlink(missing_ok=True)
+            if own:
+                clear_run_dir(avd)          # lna-emud's folder (read-only) with its namespace
+            raise jobio.Refuse(f"avd {avd} did not start: the emulator exited (code {p.returncode}){wiped}"
+                               + start_failure(avd, log_from) + f"; log: {settings.LOGS}/emu-{avd}.log on {settings.HOST}")
+        state = adb_state(serial)
+        # Booted = sys.boot_completed read through an authorised adb. A guest that does not accept this
+        # host's adb key stays "unauthorized" for good (nobody can tap Allow on a headless AVD).
+        if state == "unauthorized":
+            unauth_since = unauth_since or time.time()
+            if time.time() - unauth_since >= AUTH_WAIT_S:
+                emu_stop(avd)
+                if change == "wipe":
+                    raise jobio.Refuse(f"avd {avd} stayed 'device unauthorized' for {AUTH_WAIT_S // 60} min{wiped}: not "
+                                 f"expected after a wipe; stopped it; details: avd log {avd}")
+                # -skip-adb-auth does not help here: run for real (emulator 37.1.11, a Google Play AVD first booted
+                # with another key), the guest stayed unauthorized; it only doubled the time to this refusal
+                fix = (f"You may wipe it: avd wipe {avd} (erases its data; then it accepts {settings.HOST}'s key)"
+                       if avds.wipe_allowed(avd) else
+                       f"The SERVER's user makes the AVD on this host, or wipes its data once (server/README.md, Jobs)")
+                raise jobio.Refuse(f"avd {avd} stayed 'device unauthorized' for {AUTH_WAIT_S // 60} min"
+                             f": the AVD does not accept {settings.HOST}'s adb key (seen with a Google Play image whose data "
+                             f"was booted on another machine: it trusts only that machine's key); stopped it. {fix}; "
+                             f"details: avd log {avd}")
+        else:
+            unauth_since = None
+        if state == "device":
+            try:
+                r = jobio.run(adb_argv(serial, "shell", "getprop", "sys.boot_completed"), timeout=15)
+                if r.stdout.strip() == "1":
+                    break
+            except subprocess.TimeoutExpired:
+                pass
+        time.sleep(5)
+    else:
+        emu_stop(avd)
+        raise jobio.Refuse(f"emulator {avd} did not boot in 10 min{wiped}")
+    for k in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+        jobio.run(adb_argv(serial, "shell", "settings", "put", "global", k, "0"))
+    jobio.run(adb_argv(serial, "shell", "input", "keyevent", "82"))
+    jobio.say(f"avd {avd} booted as {serial} in {time.time() - t0:.0f}s")
+    return serial
+
+
+def pid_alive(pid):
+    """True while the process runs. A child of this process that ended is reaped here: until then it is a
+    zombie that kill(pid, 0) still finds (avd wipe and avd uninstall stop the emulator they started)."""
+    try:
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            return False
+    except ChildProcessError:
+        pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def emu_stop(avd, by_reaper=False, wait_s=20):
+    """Ask the emulator to quit (adb emu kill) and wait up to wait_s for it; kill it only after that.
+    Returns False if it was not running, "killed" if it had to be killed, else True."""
+    d = emu_state(avd)
+    if not d:
+        return False
+    if not by_reaper and d["peer"] != settings.PEER and settings.PEER != "local":
+        raise jobio.Refuse(f"avd {avd} belongs to {d['peer']}")
+    try:
+        console(d["serial"], "kill")
+    except subprocess.TimeoutExpired:
+        pass
+    killed = False
+    for _ in range(wait_s):
+        if not pid_alive(d["pid"]):
+            break
+        time.sleep(1)
+    else:
+        try:
+            os.killpg(d["pid"], signal.SIGKILL)
+            killed = True
+        except OSError:
+            pass
+    (settings.EMUS / f"{avd}.json").unlink(missing_ok=True)
+    if d.get("adb"):
+        clear_run_dir(avd)
+    return "killed" if killed else True
+
+
+def my_emu(avd):
+    check_avd(avd)
+    d = emu_state(avd)
+    if not d:
+        raise jobio.Refuse(f"avd {avd} is not running (avd start {avd})")
+    if d.get("change"):
+        raise jobio.Refuse(f"avd {avd} is being changed for good (avd {d['change']}); it stops when that ends")
+    if d["peer"] != settings.PEER and settings.PEER != "local":
+        raise jobio.Refuse(f"avd {avd} belongs to {d['peer']}")
+    emu_touch(avd)
+    return d["serial"]

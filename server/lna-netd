@@ -1,0 +1,317 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+"""lna-netd: the only network a peer's box (S-1) or AVD (S-3) gets. Started by lna-job, OUTSIDE their network
+namespace, as the parent of the bwrap that makes it:
+
+    lna-netd <sock> <log> <who> [--dns <dns-sock>] -- <argv...>
+
+It serves an HTTP proxy on the UNIX socket <sock>, never on TCP: CONNECT host:port, and plain-HTTP requests
+with an absolute URI. Names are resolved here, and only global addresses are used: this host's loopback (its
+adb server, lna-server), the LAN, link-local and other special ranges are refused (403), whatever name or
+address was asked for; the connection goes to the address checked, so a name cannot change it afterwards.
+Every target goes to <log> with <who>. Inside the namespace a relay (lna-boxd, lna-emud) turns a 127.0.0.1
+port into <sock>. With --dns, DNS queries arriving on <dns-sock> (a stream: 2-byte length, the query) are
+passed to this host's resolver (its /etc/resolv.conf) and answered the same way; an answer may name any
+address, but a connection still goes only where the proxy allows.
+
+<argv> runs as this process's child: lna-netd forwards TERM and INT to it, lives exactly as long as it, and
+exits with its exit code (bwrap --die-with-parent ends the child if this process is killed).
+"""
+import ipaddress
+import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+HEAD_MAX = 65536          # request line and headers
+HEAD_WAIT_S = 30
+CONNECT_WAIT_S = 20
+MAX_CONNS = 256
+
+LOG_EVERY_S = 600          # one line per verdict and target in this time: an AVD's own chatter is steady
+
+log_lock = threading.Lock()
+logged = {}
+slots = threading.BoundedSemaphore(MAX_CONNS)
+
+
+def log(path, who, msg, key=None):
+    with log_lock:
+        if key is not None:
+            if time.time() - logged.get(key, 0) < LOG_EVERY_S:
+                return
+            logged[key] = time.time()
+        try:
+            with open(path, "a") as f:
+                f.write(f"{time.strftime('%F %T')} {who} {msg}\n")
+        except OSError:
+            pass
+
+
+def usable(ip):
+    """Only global unicast addresses; an IPv4-mapped IPv6 address is judged by its IPv4 address."""
+    a = ipaddress.ip_address(ip.split("%", 1)[0])
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return a.is_global and not a.is_multicast
+
+
+def resolve(host, port):
+    """The global IPv4 addresses of host (a name or an IPv4 literal), in the resolver's order. IPv4 only: on
+    IPv6 a LAN host often has a global address, so is_global would not keep the LAN out."""
+    infos = socket.getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    out = []
+    for fam, _, _, _, addr in infos:
+        if addr[0] not in [a for _, a in out] and usable(addr[0]):
+            out.append((fam, addr[0]))
+    return out
+
+
+def pump(src, dst):
+    """Copy src to dst. At src's end pass it on as a half-close, so dst's answer still comes back (a client
+    may send its request and shut its writing side before it reads); on an error end both ways."""
+    clean = False
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                clean = True
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    try:
+        if clean:
+            dst.shutdown(socket.SHUT_WR)
+        else:
+            for s in (src, dst):
+                s.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def read_head(conn):
+    conn.settimeout(HEAD_WAIT_S)
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        data = conn.recv(4096)
+        if not data or len(buf) + len(data) > HEAD_MAX:
+            return None, b""
+        buf += data
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    return head.decode("latin-1"), rest
+
+
+def split_target(method, target):
+    """(host, port) of a CONNECT authority or an absolute http:// URI; ValueError otherwise."""
+    if method == "CONNECT":
+        auth = target
+    else:
+        if not target.lower().startswith("http://"):
+            raise ValueError("only CONNECT or an absolute http:// URI")
+        auth = target[7:].split("/", 1)[0].split("?", 1)[0]
+        if "@" in auth:
+            raise ValueError("user info in the URI")
+    if auth.startswith("["):
+        host, _, port = auth[1:].partition("]")
+        port = port.removeprefix(":")
+    else:
+        host, _, port = auth.rpartition(":") if auth.count(":") == 1 else (auth, "", "")
+    port = int(port or (443 if method == "CONNECT" else 80))
+    if not host or not 0 < port < 65536:
+        raise ValueError("bad host or port")
+    return host, port
+
+
+def answer(conn, code, text):
+    try:
+        conn.sendall(f"HTTP/1.1 {code} {text}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+    except OSError:
+        pass
+
+
+def handle(conn, logpath, who):
+    up = None
+    try:
+        head, rest = read_head(conn)
+        if head is None:
+            return
+        lines = head.split("\r\n")
+        try:
+            method, target, version = lines[0].split(" ", 2)
+            host, port = split_target(method.upper(), target)
+        except ValueError as e:
+            log(logpath, who, f"REFUSED {lines[0][:200]!r}: {e}")
+            answer(conn, 400, "Bad Request")
+            return
+        hp = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        if ":" in host:
+            log(logpath, who, f"REFUSED {hp}: IPv6 targets are not offered", key=("6", hp))
+            answer(conn, 403, "Forbidden")
+            return
+        try:
+            addrs = resolve(host, port)
+        except (OSError, UnicodeError) as e:
+            log(logpath, who, f"FAILED {hp}: {e}", key=("F", hp))
+            answer(conn, 502, "Bad Gateway")
+            return
+        if not addrs:
+            log(logpath, who, f"REFUSED {hp}: not a public address (this host, the LAN or another "
+                              f"special range)", key=("R", hp))
+            answer(conn, 403, "Forbidden")
+            return
+        err = None
+        for fam, ip in addrs:
+            try:
+                up = socket.create_connection((ip, port), timeout=CONNECT_WAIT_S)
+                break
+            except OSError as e:
+                err = e
+        if up is None:
+            log(logpath, who, f"FAILED {hp}: {err}", key=("F", hp))
+            answer(conn, 502, "Bad Gateway")
+            return
+        log(logpath, who, f"OK {method.upper()} {hp} ({up.getpeername()[0]})", key=("O", hp))
+        up.settimeout(None)
+        conn.settimeout(None)
+        if method.upper() == "CONNECT":
+            conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        else:
+            # one request per connection: a following request may name another host
+            keep = [l for l in lines[1:] if l.split(":", 1)[0].strip().lower()
+                    not in ("connection", "proxy-connection", "keep-alive", "proxy-authorization")]
+            up.sendall("\r\n".join([lines[0], *keep, "Connection: close", "", ""]).encode("latin-1") + rest)
+        t = threading.Thread(target=pump, args=(up, conn), daemon=True)
+        t.start()
+        pump(conn, up)
+        t.join()
+    except OSError:
+        pass
+    finally:
+        for s in (up, conn):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        slots.release()
+
+
+def nameservers():
+    out = []
+    try:
+        for line in open("/etc/resolv.conf"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "nameserver":
+                out.append(parts[1].split("%", 1)[0])
+    except OSError:
+        pass
+    return out or ["127.0.0.53"]
+
+
+def dns_one(conn):
+    try:
+        conn.settimeout(10)
+        head = conn.recv(2, socket.MSG_WAITALL)
+        if len(head) != 2:
+            return
+        query = conn.recv(struct.unpack(">H", head)[0], socket.MSG_WAITALL)
+        for ns in nameservers():
+            fam = socket.AF_INET6 if ":" in ns else socket.AF_INET
+            with socket.socket(fam, socket.SOCK_DGRAM) as u:
+                u.settimeout(4)
+                try:
+                    u.sendto(query, (ns, 53))
+                    while True:
+                        answer, src = u.recvfrom(65535)
+                        if src[0] == ns and answer[:2] == query[:2]:      # the reply to this query
+                            conn.sendall(struct.pack(">H", len(answer)) + answer)
+                            return
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    finally:
+        conn.close()
+        slots.release()
+
+
+def serve_dns(srv):
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        if not slots.acquire(blocking=False):
+            conn.close()
+            continue
+        threading.Thread(target=dns_one, args=(conn,), daemon=True).start()
+
+
+def listen(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX)
+    old = os.umask(0o177)               # mode 0600 without a chmod, which would follow a link put there
+    try:
+        srv.bind(path)
+    finally:
+        os.umask(old)
+    srv.listen(64)
+    return srv
+
+
+def serve(srv, logpath, who):
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        if not slots.acquire(blocking=False):
+            answer(conn, 503, "Too Many Connections")
+            conn.close()
+            continue
+        threading.Thread(target=handle, args=(conn, logpath, who), daemon=True).start()
+
+
+def main(argv):
+    dns = None
+    if len(argv) >= 5 and argv[3] == "--dns":
+        dns, argv = argv[4], argv[:3] + argv[5:]
+    if len(argv) < 5 or argv[3] != "--":
+        print("usage: lna-netd <sock> <log> <who> [--dns <dns-sock>] -- <argv...>", file=sys.stderr)
+        return 2
+    sock, logpath, who, cmd = argv[0], argv[1], argv[2], argv[4:]
+    threading.Thread(target=serve, args=(listen(sock), logpath, who), daemon=True).start()
+    if dns:
+        threading.Thread(target=serve_dns, args=(listen(dns),), daemon=True).start()
+    log(logpath, who, f"network up: {sock}" + (f" and DNS {dns}" if dns else "") + " (public addresses only)")
+    child = subprocess.Popen(cmd)
+
+    def forward(signum, frame):
+        try:
+            child.send_signal(signum)
+        except OSError:
+            pass
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+    rc = child.wait()
+    log(logpath, who, f"network down ({cmd[0]} exited {rc})")
+    for path in (sock, dns):
+        try:
+            if path:
+                os.unlink(path)
+        except OSError:
+            pass
+    return rc if rc >= 0 else 128 - rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
