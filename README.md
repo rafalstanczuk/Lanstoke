@@ -109,21 +109,70 @@ What the SERVER guarantees:
 
 ## How it works
 
-```
-CLIENT                                     SERVER
-──────                                     ──────
-Claude Code session
-  └─ lna-client.sh ──ssh, pinned host key──► sshd :22
-       (push code, run jobs, pull results)     └─ forced command: lna-ssh-gate <client>
-                                                    └─ lna-server.py   (127.0.0.1 only, logs every request)
-                                                         └─ lna-job     (allowlisted jobs, argv only, locks, time caps)
-                                                              ├─ Gradle in the CLIENT's bubblewrap box (lna-boxd)
-                                                              └─ emulators and adb, through fixed actions only
+Two kinds of request come in through SSH. rsync (code up, results down) goes straight to the
+CLIENT's own workspace; job words go through `lna-server` to `lna-job`, the only thing that does work.
+
+```mermaid
+flowchart LR
+  subgraph CL["CLIENT"]
+    cc["Claude Code session<br/>skill lna-android-remote"] --> lc["lna-client.sh"]
+  end
+  subgraph SV["SERVER"]
+    sshd["sshd :22"] --> gate["lna-ssh-gate<br/>forced command: an accepted CLIENT key<br/>runs only this, from the LAN only"]
+    gate -->|"rsync: code up, results down"| rr["rrsync<br/>jailed to the CLIENT's workspace"]
+    gate -->|"job words"| srv["lna-server.py<br/>127.0.0.1 only, logs every request"]
+    srv --> job["lna-job<br/>allowlisted jobs, words only,<br/>locks, time caps"]
+    job -->|"UNIX socket"| box["lna-boxd: the CLIENT's bubblewrap box<br/>Gradle with a warm daemon"]
+    job --> avd["AVDs: headless, cold, -read-only"]
+    job -.->|"hold who, if installed"| hold["holders tool<br/>the SERVER's own use comes first"]
+    rr --- ws[("workspace of each CLIENT<br/>projects, _out results, _in uploads")]
+    box --- ws
+  end
+  lc -->|"SSH over the LAN, pinned host key"| sshd
 ```
 
 The CLIENT finds the SERVER by its SSH **host key**, not its IP address: by the last address that
 worked, by its mDNS name `<server>.local`, or by a scan of the LAN. DHCP address changes don't
 matter.
+
+One `lna-client.sh build`: push, run, pull. A dropped connection picks the answer up where it broke.
+
+```mermaid
+sequenceDiagram
+  participant C as lna-client.sh on the CLIENT
+  participant G as sshd and lna-ssh-gate
+  participant J as lna-server.py and lna-job
+  participant B as the CLIENT's box
+  C->>G: push: rsync, only the changed files
+  C->>G: stream gradle project tasks
+  G->>J: the job words, to 127.0.0.1
+  J->>J: check each word, hold who, wait for a free slot
+  J->>B: run Gradle
+  B-->>J: output and exit code
+  J-->>C: the output as it comes, then a last line with the exit code
+  C->>G: pull: rsync of the job's _out folder
+```
+
+With `LNA_NETWORK=own` (the default), each box and each AVD has a network of its own. A build or an
+app under test reaches public addresses only, never the SERVER or its LAN.
+
+```mermaid
+flowchart LR
+  subgraph nsb["the CLIENT's box: its own network namespace"]
+    gr["Gradle, the wrapper, test JVMs<br/>HTTP proxy on 127.0.0.1:3128"]
+  end
+  subgraph nsa["each AVD: its own network namespace"]
+    av["the AVD<br/>its own adb server (lna-emud)"]
+  end
+  netd["lna-netd, one per box and per AVD<br/>HTTP proxy and DNS relay"]
+  pub(["the internet: public IPv4 addresses only"])
+  deny(["refused: the SERVER, its adb server,<br/>its LAN, link-local, CGNAT, IPv6"])
+  gr --> netd
+  av --> netd
+  netd --> pub
+  netd -.-x deny
+  gr -.->|"a test job only: its own AVD's adb"| av
+```
 
 ## Set up
 
