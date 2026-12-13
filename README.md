@@ -3,8 +3,10 @@
 An Android build and test server for Claude Code sessions on other computers, over the **local
 network only**. One Linux machine with the Android SDK and emulators, the **SERVER**, runs Gradle
 builds, AVD emulators, instrumented tests and device actions. Claude Code sessions on other
-machines, the **CLIENTs**, send it jobs and pull the results back. No cloud relay, no MCP server, no
-Claude message passing and no Anthropic API key: plain SSH between machines on the same LAN.
+machines, the **CLIENTs**, send it jobs and pull the results back. lna runs no LLM and no Claude
+session on the SERVER: only plain, deterministic code with a fixed list of jobs. No cloud relay, no
+MCP server, no Claude message passing and no Anthropic API key: plain SSH between machines on the
+same LAN.
 
 Every command below says where it runs: **SERVER** or **CLIENT**.
 
