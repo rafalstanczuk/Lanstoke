@@ -4,14 +4,25 @@ A background server that runs **named Android jobs** (Gradle builds, AVD e2e tes
 actions) for CLIENT machines on the LAN. CLIENTs connect over SSH; everything in this folder runs on
 the SERVER.
 
-```
-CLIENT ──ssh (pinned key)──► sshd :22 ──forced command──► lna-ssh-gate <client>
-                                                             │ 127.0.0.1:8765 + token
-                                                             ▼
-                                            lna-server.py (background, logs)
-                                                             │ argv only, no shell
-                                                             ▼
-                                            lna-job  (allowlist, locks, time caps)
+What runs here, with the defaults (sandbox on, `LNA_NETWORK=own`). Each arrow below `lna-job` starts
+the next process:
+
+```mermaid
+flowchart TB
+  cl["CLIENT"] -->|"SSH, pinned host key"| sshd["sshd :22"]
+  sshd -->|"forced command"| gate["lna-ssh-gate"]
+  gate -->|"127.0.0.1:8765, token"| srv["lna-server.py"]
+  srv -->|"argv, no shell"| job["lna-job"]
+  subgraph BOX["the CLIENT's box"]
+    direction TB
+    bn["lna-netd"] --> bb["bwrap"] --> boxd["lna-boxd"] --> gr["Gradle daemon"]
+  end
+  subgraph EMU["each AVD"]
+    direction TB
+    an["lna-netd"] --> ab["bwrap"] --> emud["lna-emud"] --> av["the AVD"]
+  end
+  job --> BOX
+  job --> EMU
 ```
 
 | file | role |
@@ -135,6 +146,24 @@ command or loses its output. `lna-client.sh` asks for the rest (`events`) once t
 A reader that stops taking the answer is let go: by `lna-server.py` after `LNA_WRITE_TIMEOUT` seconds
 (120, its environment), by `lna-ssh-gate` after `LNA_GATE_STALL_S` (300, `lna.local.conf`).
 
+```mermaid
+sequenceDiagram
+  participant C as CLIENT
+  participant G as lna-ssh-gate
+  participant S as lna-server.py
+  participant J as lna-job
+  C->>G: stream gradle myapp assembleDebug
+  G->>S: the words
+  S->>J: run, its output into an event file
+  S-->>G: STREAM id, the file as it grows
+  G-->>C: passed on
+  Note over C,J: the link drops, the job runs on
+  C->>G: events id from=bytes
+  G->>S: events
+  S-->>G: the rest, then END id exit=n
+  G-->>C: passed on
+```
+
 | request | does | lock |
 |---|---|---|
 | `ping` | `PONG <server> <time> peer=<you>` | none |
@@ -202,6 +231,21 @@ AVD's adb server; a `gradle` job's box finds no adb server. Boxes and AVDs start
 both sides on one network is refused, naming `avd stop`. `LNA_NETWORK=shared` gives the old way (a build or
 an app reaches this host's adb server, every device on it, and its LAN). `status` probes whether this host
 can do it (`a network of their own possible here: box yes, AVD yes …`).
+
+```mermaid
+flowchart TB
+  subgraph BOX["the CLIENT's box"]
+    g["Gradle, test JVMs"] --> p1["127.0.0.1:3128"]
+    g -.-> p2["127.0.0.1:5037"]
+  end
+  subgraph EMU["an AVD"]
+    av["the AVD"] --> emud["lna-emud"]
+  end
+  p1 -->|"lna-boxd"| n1["the box's lna-netd<br/>public IPv4 only"]
+  p2 -.->|"test job only"| sock[("adb.sock")]
+  emud -->|"its adb server"| sock
+  emud -->|"proxy, DNS"| n2["the AVD's lna-netd<br/>public IPv4 only"]
+```
 A Gradle job collects the files written during it under each module's `build/outputs/{apk,bundle,aar,
 androidTest-results,connected_android_test_additional_output}/`, `build/reports/` and `build/test-results/`.
 A failed Gradle job prints its errors (Kotlin `e:` lines, failed tasks and tests, Gradle's
@@ -223,6 +267,23 @@ while `LNA_GRADLE_MIN_MB` (4000) MB is available. It waits up to `LNA_QUEUE_MIN`
 second Gradle daemon starts in it) and its `/tmp`: a project that moves its build dir into `/tmp` may then
 find the other build's fresh files among its `_tmp/` results, and the job says so. An AVD another CLIENT uses, or one emulator more than
 `LNA_MAX_EMUS` (2), is refused at once.
+
+```mermaid
+flowchart TB
+  t["test job"] --> a["its AVD: started or reused"]
+  g["gradle job"] --> p
+  a --> p["1. the project lock"]
+  p --> s["2. a Gradle slot"]
+  s --> h["3. hold who gradle"]
+  h --> run["4. Gradle in the box"]
+  run --> res["5. _out/id, RESULT"]
+  p -.->|"QUEUED"| busy(["REFUSE busy"])
+  s -.->|"QUEUED"| busy
+  h -.->|"QUEUED"| busy
+```
+
+Each `QUEUED` waits up to `LNA_QUEUE_MIN`; the project lock and the slot share one wait, `hold who`
+has its own.
 
 **Local use comes first.** What this host's own user and Claude sessions run outside lna is checked
 with the holders tool (`LNA_HOLD`, default `~/.claude/tools/holders/hold`, installed by

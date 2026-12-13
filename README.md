@@ -113,23 +113,33 @@ Two kinds of request come in through SSH. rsync (code up, results down) goes str
 CLIENT's own workspace; job words go through `lna-server` to `lna-job`, the only thing that does work.
 
 ```mermaid
-flowchart LR
+flowchart TB
   subgraph CL["CLIENT"]
-    cc["Claude Code session<br/>skill lna-android-remote"] --> lc["lna-client.sh"]
+    cc["Claude Code session"] --> lc["lna-client.sh"]
   end
   subgraph SV["SERVER"]
-    sshd["sshd :22"] --> gate["lna-ssh-gate<br/>forced command: an accepted CLIENT key<br/>runs only this, from the LAN only"]
-    gate -->|"rsync: code up, results down"| rr["rrsync<br/>jailed to the CLIENT's workspace"]
-    gate -->|"job words"| srv["lna-server.py<br/>127.0.0.1 only, logs every request"]
-    srv --> job["lna-job<br/>allowlisted jobs, words only,<br/>locks, time caps"]
-    job -->|"UNIX socket"| box["lna-boxd: the CLIENT's bubblewrap box<br/>Gradle with a warm daemon"]
-    job --> avd["AVDs: headless, cold, -read-only"]
-    job -.->|"hold who, if installed"| hold["holders tool<br/>the SERVER's own use comes first"]
-    rr --- ws[("workspace of each CLIENT<br/>projects, _out results, _in uploads")]
-    box --- ws
+    sshd["sshd :22"] --> gate["lna-ssh-gate"]
+    gate -->|"rsync"| rr["rrsync"]
+    gate -->|"job words"| srv["lna-server.py"]
+    srv --> job["lna-job"]
+    job --> box["the CLIENT's box<br/>Gradle"]
+    job --> avd["AVDs"]
+    job -.->|"hold who"| hold["holders tool"]
+    rr --> ws[("the CLIENT's<br/>workspace")]
+    box --> ws
   end
-  lc -->|"SSH over the LAN, pinned host key"| sshd
+  lc -->|"SSH over the LAN"| sshd
 ```
+
+| part | what it is |
+|---|---|
+| `lna-ssh-gate` | the forced command of every accepted CLIENT key: lna requests only, from the LAN only |
+| `rrsync` | code up, results down, jailed to that CLIENT's workspace |
+| `lna-server.py` | listens on 127.0.0.1 only, logs every request |
+| `lna-job` | the only thing that does work: allowlisted jobs, plain words, locks, time caps |
+| the CLIENT's box | `lna-boxd`: a bubblewrap sandbox per CLIENT, with a warm Gradle daemon |
+| AVDs | headless, cold, `-read-only` |
+| holders tool | `hold who`, where installed: the SERVER's own use comes first |
 
 The CLIENT finds the SERVER by its SSH **host key**, not its IP address: by the last address that
 worked, by its mDNS name `<server>.local`, or by a scan of the LAN. DHCP address changes don't
@@ -146,10 +156,11 @@ sequenceDiagram
   C->>G: push: rsync, only the changed files
   C->>G: stream gradle project tasks
   G->>J: the job words, to 127.0.0.1
-  J->>J: check each word, hold who, wait for a free slot
+  Note over J: check each word,<br/>a free slot, hold who
   J->>B: run Gradle
   B-->>J: output and exit code
-  J-->>C: the output as it comes, then a last line with the exit code
+  J-->>G: the output as it comes
+  G-->>C: passed on, the exit code last
   C->>G: pull: rsync of the job's _out folder
 ```
 
@@ -157,22 +168,23 @@ With `LNA_NETWORK=own` (the default), each box and each AVD has a network of its
 app under test reaches public addresses only, never the SERVER or its LAN.
 
 ```mermaid
-flowchart LR
-  subgraph nsb["the CLIENT's box: its own network namespace"]
-    gr["Gradle, the wrapper, test JVMs<br/>HTTP proxy on 127.0.0.1:3128"]
+flowchart TB
+  subgraph nsb["box network"]
+    gr["Gradle, test JVMs"]
   end
-  subgraph nsa["each AVD: its own network namespace"]
-    av["the AVD<br/>its own adb server (lna-emud)"]
+  subgraph nsa["AVD network"]
+    av["the AVD"]
   end
-  netd["lna-netd, one per box and per AVD<br/>HTTP proxy and DNS relay"]
-  pub(["the internet: public IPv4 addresses only"])
-  deny(["refused: the SERVER, its adb server,<br/>its LAN, link-local, CGNAT, IPv6"])
-  gr --> netd
+  gr -.->|"test job only"| nsa
+  gr --> netd["lna-netd"]
   av --> netd
-  netd --> pub
-  netd -.-x deny
-  gr -.->|"a test job only: its own AVD's adb"| av
+  netd --> pub(["public IPv4"])
+  netd -.-x deny(["the SERVER, its LAN"])
 ```
+
+`lna-netd` (one per box and per AVD) is an HTTP proxy and a DNS relay. It refuses the SERVER, its adb
+server, its LAN, link-local and carrier-grade NAT addresses, and IPv6. Only a `test` job's box reaches
+an adb server: its own AVD's.
 
 ## Set up
 
