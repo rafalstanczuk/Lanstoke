@@ -26,7 +26,16 @@ known_hosts*
 # This machine's lna setup, written by server/install.sh or client/install.sh
 lna.local.conf
 
+# This clone's own notes: what ran for real on its machines, dated (CLAUDE.md, CLIENT-SETUP.md)
+.claude/knowledge.md
+
 # keys/ holds this machine's public keys (keys/peers: CLIENTs, keys/servers: SERVER host keys).
 # They name your machines, so they stay local: only keys/README.md is in the repository.
 keys/**
 !keys/README.md
+
+# This clone's archives of itself, copied to the SERVER by hand to try unpushed work there
+/tests/
+
+# This clone's own backlog: items, findings and what ran for real, item by item (earlier commits hold an old copy)
+/BACKLOG.md

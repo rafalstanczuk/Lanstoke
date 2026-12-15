@@ -15,8 +15,10 @@ Gradle daemons started by commands stay alive inside the box (warm builds)
 until the box has been idle for IDLE seconds; then the box exits and the
 kernel kills everything left in its PID namespace.
 --relay=PORT=PATH (repeatable; a box with a network of its own): 127.0.0.1:PORT inside the box is relayed to the
-UNIX socket PATH outside it (lna-netd's proxy, or a test job's bridge to its AVD's own adb server); a PATH that
-nobody serves just closes the connection.
+UNIX socket PATH outside it (lna-netd's proxy, or a test job's bridge to its AVD's own adb server). While nobody
+serves PATH, a connection is closed at once; on the relay to adb.sock, after its first request, and an adb
+device-tracking request is held instead, quietly, and sent on once PATH is served (L-21: AGP's ddmlib, refused or closed at once, asks again at once
+and logs two lines each time into the next build's output).
 """
 import json
 import os
@@ -185,14 +187,82 @@ def relay_pump(src, dst):
         pass
 
 
-def relay_one(conn, path):
+TRACK = b"host:track-devices"     # ddmlib's DeviceMonitor (also -l, -proto-binary): held while PATH is not served
+HOLD_ON = "adb.sock"              # only on the relay to a test job's adb bridge (box.ADB_PORT), never the proxy's
+MAX_HELD = 16                     # beyond that, closed at once as any other request
+held = 0
+
+
+def connect(path):
     up = socket.socket(socket.AF_UNIX)
     try:
         up.connect(path)
+        return up
     except OSError:
-        conn.close()
         up.close()
-        return
+        return None
+
+
+def first_request(conn):
+    """One adb request: 4 hex digits of length, then the request; None when it is not one (within 5 s)."""
+    buf = b""
+    conn.settimeout(5)
+    try:
+        while len(buf) < 4 or len(buf) < 4 + int(buf[:4], 16):
+            data = conn.recv(4096)
+            if not data or len(buf) + len(data) > 4096:
+                return None
+            buf += data
+    except (OSError, ValueError):
+        return None
+    finally:
+        conn.settimeout(None)
+    return buf
+
+
+def hold(conn, path, first):
+    """(socket to PATH, the bytes to send it first) once PATH is served; (None, b'') when the client went."""
+    sel = selectors.DefaultSelector()
+    sel.register(conn, selectors.EVENT_READ)
+    try:
+        while True:
+            up = connect(path)
+            if up:
+                return up, first
+            if sel.select(1):                       # the client sent more, or closed its side
+                data = conn.recv(65536)
+                if not data or len(first) + len(data) > 65536:
+                    return None, b""
+                first += data
+    except OSError:
+        return None, b""
+    finally:
+        sel.close()
+
+
+def relay_one(conn, path):
+    global held
+    up, first = connect(path), b""
+    if up is None:
+        first = (first_request(conn) or b"") if os.path.basename(path) == HOLD_ON else b""
+        with lock:
+            take = first[4:].startswith(TRACK) and held < MAX_HELD
+            held += take
+        if take:
+            try:
+                up, first = hold(conn, path, first)
+            finally:
+                with lock:
+                    held -= 1
+        if up is None:
+            conn.close()
+            return
+        try:
+            up.sendall(first)
+        except OSError:
+            conn.close()
+            up.close()
+            return
     t = threading.Thread(target=relay_pump, args=(up, conn), daemon=True)
     t.start()
     relay_pump(conn, up)

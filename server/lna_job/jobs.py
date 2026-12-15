@@ -57,7 +57,8 @@ def reap():
         if d and time.time() - d["last_used"] > idle:
             if d["peer"] in building:
                 continue                      # its owner is building/testing right now
-            emu.emu_stop(d["avd"], by_reaper=True)
+            emu.emu_stop(d["avd"], by_reaper=True, why=f"stopped by lna: idle for {idle // 60} min (LNA_EMU_IDLE_MIN; "
+                         f"last used {time.strftime('%H:%M:%S', time.localtime(d['last_used']))})")
             print(f"reaped idle emulator {d['avd']} ({d['peer']})")
     cutoff = time.time() - 14 * 86400        # keep 14 days of job records and logs
     for f in settings.JOBS.glob("*.json"):

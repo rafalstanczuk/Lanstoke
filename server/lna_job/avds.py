@@ -51,7 +51,8 @@ def stop_changed(avd):
     A writable boot gets two minutes to write its disks and quit before it is killed."""
     d = emu.emu_state(avd)
     if d and d.get("change") and d["peer"] == settings.PEER:
-        return emu.emu_stop(avd, wait_s=120 if d["change"] == "uninstall" else 20)
+        return emu.emu_stop(avd, wait_s=120 if d["change"] == "uninstall" else 20,
+                            why=f"stopped by lna at the end of avd {d['change']}")
     return None
 
 

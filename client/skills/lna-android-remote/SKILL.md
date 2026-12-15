@@ -133,7 +133,7 @@ lna-client.sh avd start <avd> gpu=swiftshader     # GPU mode to match baselines 
 lna-client.sh itest . <avd>                       # push + start/reuse emulator + connectedDebugAndroidTest + pull reports
 lna-client.sh itest . <avd> :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.foo.LoginTest
 lna-client.sh gradle <project> <tasks/flags...>   # the project as last pushed: no push, no pull (build = push + this + pull)
-lna-client.sh test <project> <avd> [tasks/flags...]   # the same for itest
+lna-client.sh test <project> <avd> [install=replace] [tasks/flags...]   # the same for itest
 ```
 `.` = the project root (where `gradlew` is). The project name on the server is
 the folder name, or pass it: `lna-client.sh push . myapp`; for `build`/`itest`, set
@@ -145,6 +145,7 @@ otherwise share one SERVER project, and each push would replace the other's file
 ```
 lna-client.sh avd start <avd>
 lna-client.sh device <avd> install <project>/app/build/outputs/apk/debug/app-debug.apk   # a path in YOUR workspace
+lna-client.sh device <avd> install _out/<job-id>/<project>/app/build/outputs/apk/debug/app-debug.apk   # a job's artifact: line
 lna-client.sh device <avd> launch com.example.app            # or com.example.app/.MainActivity
 lna-client.sh shot <avd> .                                   # screenshot -> .lna/out/<id>/screen.png, then Read it
 lna-client.sh device <avd> ui-dump | screenshot              # -> _out/<id>/ui.xml | screen.png: pull it to read it
@@ -156,12 +157,15 @@ lna-client.sh avd uninstall <avd> com.example.app            # for good, AVD sto
 lna-client.sh avd stop <avd>                                 # when done; frees the slot for others
 ```
 Use `ui-dump` bounds to compute tap coordinates rather than guessing from a screenshot.
+A job's outputs install from `_out/<job-id>/` on the SERVER, the path its `artifact:` line names: no pull and
+upload again (`install <avd> <local.apk>` is for APKs built on this machine).
 
 ## Build here, test there (fastest when this machine is the stronger one)
 
 ```
 lna-client.sh avd start <avd>
 lna-client.sh install <avd> app-debug.apk app-debug-androidTest.apk   # upload to _in/ + install each
+lna-client.sh install <avd> replace app-debug.apk                    # over the same app signed with another key (this session)
 lna-client.sh device <avd> instrument com.example.test/androidx.test.runner.AndroidJUnitRunner class=com.foo.BarTest#m
 lna-client.sh install <avd> queryable orchestrator-1.5.1.apk test-services-1.5.0.apk   # once per AVD start (from androidx.test)
 lna-client.sh device <avd> orchestrate com.example.test/androidx.test.runner.AndroidJUnitRunner clearPackageData=true
@@ -176,14 +180,25 @@ lna-client.sh device <avd> logcat-size 16M                           # bigger lo
 `instrument` runs `am instrument -w -r`; each `key=value` becomes `-e key value`. `orchestrate` runs the
 same through the AndroidX Test Orchestrator (one process per test, as Gradle's `execution 'ANDROIDX_TEST_ORCHESTRATOR'`);
 the AVD runs `-read-only`, so its two APKs are gone after `avd stop`. It ends with
-`RESULT … tests=N failed=M skipped=K` and exits non-zero on a failure. Shell words are plain
+`RESULT … adb_exit=<n> tests=N failed=M skipped=K` and exits non-zero on a failure (`adb_exit=` is adb's own
+exit code, 0 also when tests fail: the verdict is the word after the job id). Shell words are plain
 words: no spaces, `$`, `*`, quotes or `;`. Everything runs inside the emulator, never on the server.
 `shell` takes these commands only: `am` `appops` `cat` `cmd` `content` `date` `dumpsys` `getprop` `id` `input` `locksettings` `ls` `pidof` `pm` `ps` `run-as` `setprop` `settings` `stat` `svc` `uptime` `wm` (`shell run-as <pkg> ls files`: a debuggable app's own files).
 
 ## Reading results
 
-- The streamed output ends with `RESULT <job-id> pass|fail|aborted exit=<n> <secs> [tests=N failed=M]`,
-  plus `artifact: _out/<id>/...apk` lines and `tests: N run, M failed: Class#method, ...`.
+- The streamed output ends with `RESULT <job-id> pass|fail|aborted exit=<n> <secs> [tests=N failed=M [uptodate=K]] [sha256=<12 hex>,...]`,
+  plus `artifact: _out/<id>/...apk (<size>) sha256=<64 hex>` lines and `tests: N run, M failed: Class#method, ...`.
+  `tests=` counts the tests this job ran; `uptodate=K` the tests of test tasks Gradle did not run now (up to
+  date, or from the build cache), read from their last results: N + K is the whole count, no `--rerun-tasks`
+  needed. Those come from the task lines, which `-q` hides.
+- Which build was tested: the answer says it, nothing to look up. `itest`/`test` name the APKs they built
+  (`artifact:`) and those they did not rebuild (`apk from an earlier job (not rebuilt now): ... sha256=`).
+  `device … instrument|orchestrate` first prints `tested builds, installed on <avd>: <app> (<size>) sha256=…;
+  <test-pkg> …` (read from the AVD before the run; `not installed` when absent). `device … install` ends with
+  `RESULT device install pass exit=0 sha256=<64 hex>` of the file installed. To match a local APK, compare
+  with `sha256sum <apk>`; after a pull, `sha256sum -c SHA256SUMS` in `.lna/out/<id>/`. `hashes: N files, X MB,
+  Y ms` is what hashing cost the SERVER.
 - A failed build prints its errors before `RESULT` and saves them to `_out/<id>/errors.txt`.
   `itest` and `device … instrument` save the device's `logcat.txt` and `crash.txt` (crashes are
   printed). Other jobs: `lna-client.sh run . device <avd> logcat 500 crash` (or `Tag:D '*:S'`)
@@ -197,10 +212,22 @@ words: no spaces, `$`, `*`, quotes or `;`. Everything runs inside the emulator, 
   that AVD's data on the SERVER for good: run it only when the user asks for that AVD, and only for
   one `avd list` marks `wipe allowed` (the SERVER's user chooses those). It boots the AVD once to
   check it and stops it; every later boot is a first boot.
+- `avd start` may say `the emulator found a lock that an earlier emulator of it left …; lna removed <files> … and
+  starts it once more`: nothing to do. A refusal `… found a lock in that AVD's folder held (L-14): …` means lna could
+  not clear it (another emulator runs that AVD, or it did not help): tell the user, use another AVD.
+- A job on an AVD that stopped says why and when: `no AVD of lna runs as <serial> (any more): avd <avd> stopped at
+  <time>: <why>` (also after `device logs: none`). The why is `avd stop by CLIENT <name>` (yours: another session of
+  this machine may have sent it), lna's own stop (`idle for N min`, a boot that failed), or `the emulator exited
+  without a stop from lna` with its exit code and last errors: then `avd log <avd>`, and tell the user if it recurs.
 - Two uninstalls; pick the one the task calls for:
   - `device <avd> uninstall <pkg>`: for the running session (a clean install before a test, a
     package left by an earlier run). The AVD boots `-read-only`, so the app is back after `avd stop`.
-    This is the usual one.
+    This is the usual one. A package that is not installed passes (`… not installed …: nothing to remove`).
+  - `INSTALL_FAILED_UPDATE_INCOMPATIBLE` (the AVD holds the app signed with another key): add `replace` to
+    `device <avd> install <apk>` or `install <avd> replace <apk>...`, or `install=replace` to `itest`/`test`
+    (`itest . <avd> install=replace`): lna uninstalls that package for this session and installs or tests once
+    more, and says so. After a failed test run the app may be gone already (`… is no longer installed: nothing to
+    uninstall; testing again`).
   - `avd uninstall <avd> <pkg>`: for good, in the AVD's stored data, for every later boot and every
     CLIENT; the AVD must be stopped. Use it when the task needs the AVD itself without the app, e.g.
     an app stored in the AVD, signed with another key, makes every `install` of your build fail with

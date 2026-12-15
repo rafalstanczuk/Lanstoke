@@ -21,7 +21,10 @@ HELP = """jobs on this host (plain words only):
   gradle <project> <tasks/flags...>         e.g. gradle myapp :app:assembleDebug --offline -Pkey=val --tests a.B*
                                             env=<NAME>=<value>: an environment variable for the build and its JVM
                                             tests (logged like every word: never a secret)
-  test <project> <avd> [tasks/flags...]     start/reuse the avd, default task connectedDebugAndroidTest (env= as for gradle)
+  test <project> <avd> [install=replace] [tasks/flags...]
+                                            start/reuse the avd, default task connectedDebugAndroidTest (env= as for gradle);
+                                            install=replace: an app on the AVD signed with another key is uninstalled for
+                                            this session and the test run once more
   avd list | avd start <avd> [gpu=swiftshader_indirect|swiftshader] | avd stop <avd> | avd log <avd> [lines]
                                             (list: emulator version, each AVD's system image; log: the emulator's own log)
   avd wipe <avd>                            reset a stopped AVD's data for good (Device Manager's Wipe Data), boot it
@@ -37,7 +40,7 @@ HELP = """jobs on this host (plain words only):
                                             has not turned it off (LNA_AVD_CREATE), within its disk limits;
                                             else written down for that user
   avd delete <name>                         delete an AVD you made with avd create (stopped)
-  device <avd> install <workspace.apk> [queryable] | uninstall|clear|stop-app <pkg> | launch <pkg>[/<act>]
+  device <avd> install <workspace.apk> [queryable] [replace] | uninstall|clear|stop-app <pkg> | launch <pkg>[/<act>]
                screenshot | ui-dump | logcat [n] [main|system|crash|events|all] [Tag:P ...] | logcat-clear | tap x y | swipe x1 y1 x2 y2 [ms] | text <w> | key <KEYCODE>
                instrument <test-pkg>/<runner> [key=value ...]   (am instrument -w -r; e.g. class=a.B#m)
                orchestrate <test-pkg>/<runner> [key=value ...]  (the same through the AndroidX Test Orchestrator;
@@ -165,10 +168,14 @@ def main(w):
     elif j == "test" and len(a) >= 2:
         jobio.project_dir(a[0])
         serial = emu.emu_start(a[1])
+        if anr := emu.close_anr(serial):                  # a dialog over the screen fails screen tests (L-15)
+            jobio.say(anr)
         words = a[2:]
+        replace = "install=replace" in words                     # lna's word, never Gradle's (L-18)
+        words = [w for w in words if w != "install=replace"]
         if not any(not w.startswith("env=") for w in words):     # env= words alone keep the default task
             words = [*words, "connectedDebugAndroidTest"]
-        rc = gradle.do_gradle(a[0], words, serial=serial, kind="test")
+        rc = gradle.do_gradle(a[0], words, serial=serial, kind="test", replace=replace)
         emu.emu_touch(a[1])
         return 0 if rc == 0 else 1
     elif j == "avd" and a[:1] == ["list"]:
@@ -210,7 +217,7 @@ def main(w):
         avds.avd_delete(a[1])
     elif j == "avd" and len(a) == 2 and a[0] == "stop":
         emu.check_avd(a[1])
-        jobio.say(f"stopped {a[1]}" if emu.emu_stop(a[1]) else f"{a[1]} was not running")
+        jobio.say(f"stopped {a[1]}" if emu.emu_stop(a[1], why=f"avd stop by {emu.who_stops()}") else f"{a[1]} was not running")
     elif j == "device" and len(a) >= 2:
         return devices.device(a[0], a[1], a[2:]) or 0
     elif j == "jobs":

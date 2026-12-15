@@ -49,4 +49,5 @@ Rules that apply everywhere here:
   pushed, never the installer; the CLIENT skill's hook does it once a session).
   `lna-client.sh help | tail -1` names the commit the SERVER runs.
 - Say what has run for real on the SERVER and what was only tested against the fake SDK or stubs
-  (`.claude/knowledge.md`, "What has run for real").
+  (`.claude/knowledge.md`, "What has run for real", and the statuses in `BACKLOG.md`: this clone's own
+  notes, both gitignored; in the repository only a commit message or a pull request says it, by role).

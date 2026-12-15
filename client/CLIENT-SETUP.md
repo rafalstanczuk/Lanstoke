@@ -102,9 +102,9 @@ Tell them what it will do:
 
 When `check` shows a PONG:
 1. Tell the user: "First PONG from the SERVER received at <time>."
-2. In `.claude/knowledge.md`, under "What has run for real", add
-   `<date>: a new CLIENT -> SERVER PONG over SSH (client/install.sh check)`. Commit it in this
-   clone; the user pushes.
+2. In `.claude/knowledge.md`, under "What has run for real" (create both if missing), add
+   `<date>: a new CLIENT -> SERVER PONG over SSH (client/install.sh check)`. The file is this
+   clone's own notes: git ignores it, never commit it.
 
 ## Using the SERVER
 

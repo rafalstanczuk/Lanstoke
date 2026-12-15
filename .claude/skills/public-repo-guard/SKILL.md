@@ -1,6 +1,6 @@
 ---
 name: public-repo-guard
-description: This repository is public. Use before writing anything into it (docs, knowledge.md, BACKLOG.md, tests, code comments, commit messages, PR text) and before git commit or push; when you are about to "remember", "note down" or "record" a finding, a test result or a lesson; when work for another project, another machine or a real device brought you here; when a "BLOCKED by public-guard" message appears.
+description: This repository is public. Use before writing anything into it (docs, tests, code comments, commit messages, PR text) and before git commit or push; when you are about to "remember", "note down" or "record" a finding, a test result or a lesson; when work for another project, another machine or a real device brought you here; when a "BLOCKED by public-guard" message appears.
 ---
 
 # This repository is public
@@ -25,6 +25,9 @@ you work on may get into it.
   project (outside the repository), never a file in the repository.
 - **This machine's settings, names and keys:** the repository's gitignored files (each one is listed
   in `.gitignore`). Check with `git check-ignore -v <file>` before you write a private value into one.
+- **What ran on this user's machines, dated (deploys, runs, their state):** `.claude/knowledge.md`
+  and `BACKLOG.md`, both gitignored. In the repository only a commit message or a pull request says it,
+  by role.
 - **Scratch work, logs and test projects:** a temp folder outside the repository.
 - **In the repository:** roles and made-up stand-ins. Write "the SERVER", "a CLIENT", "a test
   project", "an AVD", `<user>`, `<host>`, `~/` instead of the real home path, `192.0.2.x` (an address

@@ -45,7 +45,8 @@ can plant links there). `server/README.md` has the setup and the job table.
   pass a license-accepting flag or answer (how the SDK tool treats a system image's license: not checked). `PEER == "local"` is the SERVER's own user (install.sh setup
   makes written-down orders that way); no CLIENT may be named `local` (the gate and installers refuse it). Nothing a peer sends may run on the host: no host paths from a peer (only
   `ws_file()` inside the peer's workspace, `DEV_PATH` on the device), never `shell=True`.
-- **A job that produces output** calls `job_start()`, writes under `OUT / JOB_ID`, and ends with
+- **A job that produces output** calls `job_start()`, writes with `jobio.out_write(rel, data)` or
+  `jobio.out_copy(src, rel)` (never a path under `OUT`: the box can plant links in `_out`, S-4), and ends with
   `job_end(verdict, summary)`. That gives the `RESULT <id> pass|fail|aborted …` line the client
   parses, plus `job.log`. Return non-zero on a failure (`main` returns `device()`'s value).
 - **Query or command.** A request that only reads is a query: list it in `is_query` in both
@@ -124,14 +125,14 @@ can plant links there). `server/README.md` has the setup and the job table.
 
 - `bash server/tests/smoke-fake-sdk.sh` drives `lna-job` against a fake adb and emulator in a
   temp `LNA_HOME`. It needs no server, SSH or emulator, and prints PASS/FAIL per check. Add a check
-  for every new action, including its refusal. Here the resource guard wants it run as
-  `~/.claude/tools/capped light bash server/tests/smoke-fake-sdk.sh`. Its seams: flag files next to
+  for every new action, including its refusal. Where the machine wraps heavy jobs (a resource limit), run it
+  through that wrapper. Its seams: flag files next to
   the fake adb (`adb.fail`, `adb.state`, `adb.nopkg`, `adb.badpath`) and the fake emulator
   (`emulator.stay`); a fake `pgrep` in the fake SDK reads `pgrep.pids` (lna-job's PATH starts there);
   the in-process part sets `JDK_ROOTS`/`BOX_RO`, `ARCSTATS`, `AUTH_WAIT_S` and `CONF`.
 - The smoke test proves argument handling and bookkeeping, not real adb. Say "tested against a
-  fake SDK" until a CLIENT has run the action against a real AVD on the SERVER (`.claude/knowledge.md`
-  lists those that have).
+  fake SDK" until a CLIENT has run the action against a real AVD on the SERVER (this clone's
+  gitignored `BACKLOG.md` and `.claude/knowledge.md`, if it has them, say which have).
 - Pushing is the user's. Deploying: **SERVER:** `server/install.sh update` (pull, set up, restart when
   the code changed), or, where the SERVER's user set `LNA_REMOTE_UPDATE=on`, **CLIENT:**
   `lna-client.sh update` (the job `update`: fetch + `merge --ff-only` of what is pushed, the pushed code

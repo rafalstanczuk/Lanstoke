@@ -22,6 +22,12 @@ fi
 echo "EMU $*" >> "$(dirname "$0")/emulator.calls"
 # an AVD whose skin folder is gone: the real emulator's words, then exit 1 (BACKLOG L-13)
 [[ " $* " == *" -avd skinavd "* ]] && { echo "INFO         | Checking system compatibility:"; echo "ERROR        | unknown skin name 'pixel_2_xl'"; exit 1; }
+# an AVD whose lock an earlier emulator left looks held: the real emulator's FATAL (BACKLOG L-14); lock.always: every time
+if [[ " $* " == *" -avd lockavd "* ]]; then
+  [[ -e "$ANDROID_AVD_HOME/lockavd.avd/snapshot.lock.lock" || -e "$(dirname "$0")/lock.always" ]] && {
+    echo "FATAL        | A snapshot operation for 'lockavd' is pending and timeout has expired. Exiting..."; exit 1; }
+  rm -f "$(dirname "$0")/../platform-tools/adb.absent"      # it runs: its port answers from now on
+fi
 grep -qs start-server "$(dirname "$0")/../platform-tools/adb.calls" && echo "ADB-UP" >> "$(dirname "$0")/emulator.calls"
 # in a network of its own (lna-emud started it with -http-proxy): whether this host's listener is reachable,
 # then a console on its -port until "kill"
@@ -50,18 +56,42 @@ fi
 shift 2
 case "$1 $2" in
   "shell getprop") [[ "$3" == ro.build.version.sdk ]] && echo 34 || echo 1;;
-  "shell pm") if [[ "$3" == path ]]; then
+  "shell pm") if [[ "$3" == disable-user ]]; then echo "Package $6 new state: disabled-user"; exit 0; fi
+    if [[ "$3" == path ]]; then
+      # the setup app of google_apis images: only where adb.sdksetup says this image has it (L-15)
+      [[ "$4" == com.google.android.googlesdksetup && ! -e "$(dirname "$0")/adb.sdksetup" ]] && exit 1
       [[ -e "$(dirname "$0")/adb.nopkg" ]] && exit 1
       [[ -e "$(dirname "$0")/adb.badpath" ]] && { echo "package:/data/app/x;id/base.apk"; exit 0; }
       echo "package:/data/app/~~Ab1-_==/$4-Zx9==/base.apk"
+    elif [[ "$3 $4" == "list packages" ]]; then if [[ -e "$(dirname "$0")/adb.listed" ]]; then echo "package:$5"; fi
+    elif [[ "$3 $4" == "list instrumentation" ]]; then
+      echo "instrumentation:a.b.test/androidx.test.runner.AndroidJUnitRunner (target=a.b)"
     else echo "ok $*"; fi;;
-  "shell am"|"shell CLASSPATH="*) printf '%s\n' \
+  # an APK's bytes in this fake guest: "apk:<its path>"; adb.nosha: a guest without sha256sum
+  "shell sha256sum") [[ -e "$(dirname "$0")/adb.nosha" ]] && { echo "/system/bin/sh: sha256sum: not found"; exit 127; }
+      shift 2; for f in "$@"; do printf 'apk:%s' "$f" | sha256sum | sed "s|-\$|$f|"; done;;
+  "shell stat") shift 4; for f in "$@"; do printf 'apk:%s' "$f" | wc -c; done;;
+  "exec-out cat") printf 'apk:%s' "$3";;
+  # adb.anr: a "not responding" dialog has the focus until CLOSE_SYSTEM_DIALOGS (L-15)
+  "shell dumpsys") if [[ "$3" == window && -e "$(dirname "$0")/adb.anr" ]]; then
+      echo "  mCurrentFocus=Window{c59976f u0 Application Not Responding: com.android.systemui}"; else echo "ok $*"; fi;;
+  "shell am"|"shell CLASSPATH="*) [[ "$3" == broadcast ]] && { rm -f "$(dirname "$0")/adb.anr"; echo "Broadcast completed: result=0"; exit 0; }
+    printf '%s\n' \
     "INSTRUMENTATION_STATUS: class=a.B" "INSTRUMENTATION_STATUS: test=ok1" "INSTRUMENTATION_STATUS_CODE: 0" \
     "INSTRUMENTATION_STATUS: class=a.B" "INSTRUMENTATION_STATUS: test=bad" "INSTRUMENTATION_STATUS_CODE: -2" \
     "INSTRUMENTATION_STATUS: class=a.B" "INSTRUMENTATION_STATUS: test=gated" "INSTRUMENTATION_STATUS_CODE: -4" \
     "INSTRUMENTATION_CODE: -1";;
   "pull "*) mkdir -p "$3"; echo pulled > "$3/file.txt";;
-  "uninstall "*) echo Success;;
+  # L-18: adb.uninstall-missing: the package is not there (as after a failed test run on the SERVER), so an install
+  # meets no other key's app any more, unless adb.listed says it is still there; adb.incompatible: installs meet the
+  # app signed with another key, until it is uninstalled
+  "uninstall "*) [[ -e "$(dirname "$0")/adb.uninstall-missing" ]] && {
+        [[ -e "$(dirname "$0")/adb.listed" ]] || rm -f "$(dirname "$0")/adb.incompatible"
+        echo "Failure [DELETE_FAILED_INTERNAL_ERROR]"; exit 1; }
+      rm -f "$(dirname "$0")/adb.incompatible"; echo Success;;
+  "install "*) [[ -e "$(dirname "$0")/adb.incompatible" ]] && {
+      echo "adb: failed to install x.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package a.b signatures do not match newer version; ignoring!]" >&2; exit 1; }
+      echo "ok $*";;
   "emu kill") kill "$(cat "$(dirname "$0")/../emulator/emulator.pid" 2>/dev/null)" 2>/dev/null; echo OK;;
   "logcat -b") if [[ "$*" == *crash*-d* ]]; then echo "E AndroidRuntime: FATAL EXCEPTION: main"; else echo "ok $*"; fi;;
   *) echo "ok $*";;
@@ -164,7 +194,8 @@ check() {  # check <name> <expected exit> <grep pattern or -> <job words...>
   if [[ "$rc" == "$want" && ( "$pat" == - || "$out" == *"$pat"* ) ]]; then echo "PASS $name"
   else echo "FAIL $name (exit $rc, want $want, pattern '$pat')"; echo "$out" | tail -5 | sed 's/^/     /'; fails=$((fails + 1)); fi
 }
-check "instrument counts and fails on a failure" 1 "tests=3 failed=1 skipped=1" \
+# L-20: adb's exit code is named adb_exit=, so a failed run never reads "fail exit=0"
+check "instrument counts and fails on a failure, adb's exit named adb_exit" 1 " fail adb_exit=0 tests=3 failed=1 skipped=1" \
   device fakeavd instrument a.b.test/androidx.test.runner.AndroidJUnitRunner class=a.B#m stage0=true
 check "instrument prints device crashes"        1 "FATAL EXCEPTION" \
   device fakeavd instrument a.b.test/androidx.test.runner.AndroidJUnitRunner
@@ -188,6 +219,49 @@ mkdir -p "$T/home/lna/ws/lnatest/_in"; echo apk > "$T/home/lna/ws/lnatest/_in/o.
 check "install queryable on API 34: --force-queryable" 0 "install --force-queryable -r -t -g" device fakeavd install _in/o.apk queryable
 check "install without queryable: no --force-queryable" 0 "ok install -r -t -g" device fakeavd install _in/o.apk
 check "install with another word refused"       2 "REFUSE usage: device <avd> install" device fakeavd install _in/o.apk -d
+# I-1: which build: the installed file's sha256 in RESULT; the APKs an instrumentation runs, hashed before it runs
+check "install: RESULT names the installed file's sha256" 0 \
+  "RESULT device install pass exit=0 sha256=$(sha256sum < "$T/home/lna/ws/lnatest/_in/o.apk" | cut -d' ' -f1)" \
+  device fakeavd install _in/o.apk
+# L-18: replace uninstalls the same app signed with another key for this session, then installs once more
+touch "$T/sdk/platform-tools/adb.incompatible"
+check "install over another key's app: fails without replace" 1 "RESULT device install fail exit=1" device fakeavd install _in/o.apk
+check "install replace: the other key's app uninstalled for this session, installed again" 0 \
+  "replace: a.b on fakeavd was signed with another key; uninstalled it for this session (the AVD boots -read-only: an app stored in it is back after avd stop): Success" \
+  device fakeavd install _in/o.apk replace queryable
+check "install replace: RESULT pass with the file's sha256" 0 "RESULT device install pass exit=0 sha256=" device fakeavd install _in/o.apk replace
+touch "$T/sdk/platform-tools/adb.incompatible" "$T/sdk/platform-tools/adb.uninstall-missing"
+check "install replace: the other key's app already gone (DELETE_FAILED_INTERNAL_ERROR, not listed): installed, pass" 0 \
+  "replace: a.b on fakeavd was signed with another key and is no longer installed: nothing to uninstall" \
+  device fakeavd install _in/o.apk replace
+touch "$T/sdk/platform-tools/adb.incompatible" "$T/sdk/platform-tools/adb.listed"
+out="$(J device fakeavd install _in/o.apk replace)"; rc=$?
+if [[ $rc == 1 && "$out" == *"uninstalling it failed: Failure [DELETE_FAILED_INTERNAL_ERROR]"*"not installed again"*"RESULT device install fail exit=1"* ]]
+then echo "PASS install replace: an uninstall that fails while the app is still listed: no second install, a failure"
+else echo "FAIL install replace, uninstall fails while listed (exit $rc): $(tail -4 <<< "$out")"; fails=$((fails + 1)); fi
+rm -f "$T/sdk/platform-tools/adb.listed" "$T/sdk/platform-tools/adb.uninstall-missing"
+check "install replace twice refused"           2 "usage: device <avd> install <workspace-path.apk> [queryable] [replace]" \
+  device fakeavd install _in/o.apk replace replace
+rm -f "$T/sdk/platform-tools/adb.incompatible"; touch "$T/sdk/platform-tools/adb.uninstall-missing"
+check "uninstall of a package that is not there: pass, said so" 0 "a.b is not installed on fakeavd: nothing to remove" device fakeavd uninstall a.b
+touch "$T/sdk/platform-tools/adb.listed"
+check "uninstall that fails while the package is listed: still a failure" 1 "RESULT device uninstall fail exit=1" device fakeavd uninstall a.b
+rm -f "$T/sdk/platform-tools/adb.listed"; touch "$T/sdk/platform-tools/adb.fail"
+check "uninstall on an AVD that does not answer: a failure, never 'not installed'" 1 "RESULT device uninstall fail exit=1" device fakeavd uninstall a.b
+rm -f "$T/sdk/platform-tools/adb.fail" "$T/sdk/platform-tools/adb.uninstall-missing"
+fsha() { printf 'apk:/data/app/~~Ab1-_==/%s-Zx9==/base.apk' "$1" | sha256sum | cut -d' ' -f1; }
+out="$(J device fakeavd instrument a.b.test/androidx.test.runner.AndroidJUnitRunner)"
+if [[ "$out" == *"tested builds, installed on fakeavd: a.b (0.0 MB) sha256=$(fsha a.b); a.b.test (0.0 MB) sha256=$(fsha a.b.test)"* \
+      && "$out" == *"hashes: 2 files, "* && "$(grep '^RESULT' <<< "$out")" == *" sha256=$(fsha a.b | cut -c1-12),$(fsha a.b.test | cut -c1-12)" ]]
+then echo "PASS instrument: the target app and the test APK, hashed in the guest, named before the run and in RESULT"
+else echo "FAIL instrument hashes: $(grep -E '^(tested|hashes|RESULT)' <<< "$out")"; fails=$((fails + 1)); fi
+touch "$T/sdk/platform-tools/adb.nosha"
+check "instrument: a guest without sha256sum: hashed on this host" 1 "a.b (0.0 MB) sha256=$(fsha a.b);" \
+  device fakeavd instrument a.b.test/androidx.test.runner.AndroidJUnitRunner
+rm "$T/sdk/platform-tools/adb.nosha"; touch "$T/sdk/platform-tools/adb.nopkg"
+check "instrument: packages not installed are named" 1 "tested builds, installed on fakeavd: a.b not installed; a.b.test not installed" \
+  device fakeavd instrument a.b.test/androidx.test.runner.AndroidJUnitRunner
+rm "$T/sdk/platform-tools/adb.nopkg"
 check "shell runs a listed command"             0 "set-pin 1234" device fakeavd shell locksettings set-pin 1234
 check "shell refuses an unlisted command"       2 "REFUSE" device fakeavd shell rm -rf /sdcard
 check "shell refuses a ; word"                  2 "REFUSE" device fakeavd shell input 'text;id'
@@ -197,6 +271,14 @@ check "reboot waits for boot"                   0 "rebooted" device fakeavd rebo
 check "pull from /sdcard"                       0 "pulled/" device fakeavd pull /sdcard/Download/probe.txt
 check "pull from /etc refused"                  2 "REFUSE" device fakeavd pull /etc/passwd
 check "pull through .. refused"                 2 "REFUSE" device fakeavd pull /sdcard/../data
+# S-4: _out planted as a link to a folder outside the workspace: lna replaces the link by a folder, never writes there
+WSL="$T/home/lna/ws/lnatest"; mv "$WSL/_out" "$WSL/_out.keep"; mkdir -p "$T/elsewhere"; ln -s "$T/elsewhere" "$WSL/_out"
+check "S-4: _out planted as a link: the pull still answers" 0 "pulled/" device fakeavd pull /sdcard/Download/probe.txt
+if [[ -z "$(ls -A "$T/elsewhere")" && -d "$WSL/_out" && ! -L "$WSL/_out" && -z "$(ls -A "$T/home/lna/tmp")" ]] \
+   && compgen -G "$WSL/_out/*/pulled/file.txt" >/dev/null && compgen -G "$WSL/_out/*/job.log" >/dev/null
+then echo "PASS S-4: nothing written through the link; the pulled file and job.log in a real _out; lna's pull folder gone"
+else echo "FAIL S-4 _out link: elsewhere=[$(ls -A "$T/elsewhere")] tmp=[$(ls -A "$T/home/lna/tmp")] $(ls -la "$WSL" | grep _out)"; fails=$((fails + 1)); fi
+cp -a "$WSL/_out/." "$WSL/_out.keep/"; rm -rf "$WSL/_out"; mv "$WSL/_out.keep" "$WSL/_out"
 check "logcat crash buffer"                     0 "FATAL EXCEPTION" device fakeavd logcat 100 crash
 check "logcat filter specs"                     0 "MyApp:D *:S" device fakeavd logcat 100 MyApp:D '*:S'
 check "logcat bad filter refused"               2 "REFUSE" device fakeavd logcat 'x;y'
@@ -460,6 +542,87 @@ check "gradle: env=HOME refused"                   2 "REFUSE env HOME not allowe
 check "test: env= words alone keep the default task" 0 "FIXTURES=src/y" test EProj fakeavd env=FIXTURES=src/y
 if tail -1 "$T/gradlew.calls" | grep -q -- "connectedDebugAndroidTest"; then echo "PASS test: the default task runs beside env words"
 else echo "FAIL test default task with env: $(tail -1 "$T/gradlew.calls")"; fails=$((fails + 1)); fi
+# I-1: a build's packages with their sha256 (and SHA256SUMS); a test job also names the APKs it did not rebuild
+H="$T/home/lna/ws/lnatest/HProj"; mkdir -p "$H/app/build/outputs/apk/androidTest/debug"
+printf '#!/bin/sh\nmkdir -p app/build/outputs/apk/debug\necho fresh-app > app/build/outputs/apk/debug/app-debug.apk\necho BUILD SUCCESSFUL\n' > "$H/gradlew"
+echo old-test > "$H/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+touch -d 2020-01-01 "$H/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+out="$(J test HProj fakeavd)"; id="$(grep -o '^RESULT [^ ]*' <<< "$out" | cut -d' ' -f2)"
+a1="$(echo fresh-app | sha256sum | cut -d' ' -f1)"; a2="$(echo old-test | sha256sum | cut -d' ' -f1)"
+if [[ "$out" == *"artifact: _out/$id/HProj/app/build/outputs/apk/debug/app-debug.apk (0.0 MB) sha256=$a1"* \
+      && "$out" == *"apk from an earlier job (not rebuilt now): HProj/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk (0.0 MB) sha256=$a2"* \
+      && "$out" == *"hashes: 2 files, "* && "$(grep '^RESULT' <<< "$out")" == *" sha256=${a1:0:12},${a2:0:12}" ]]
+then echo "PASS test: the built APK and the one not rebuilt, with their sha256, in the answer and RESULT"
+else echo "FAIL test hashes: $(grep -E '^(artifact|apk from|hashes|RESULT)' <<< "$out")"; fails=$((fails + 1)); fi
+if (cd "$T/home/lna/ws/lnatest/_out/$id" && sha256sum -c --quiet SHA256SUMS) >/dev/null 2>&1 \
+   && [[ "$(wc -l < "$T/home/lna/ws/lnatest/_out/$id/SHA256SUMS")" == 1 ]]
+then echo "PASS build: _out/<id>/SHA256SUMS checks with sha256sum -c"
+else echo "FAIL SHA256SUMS: $(cat "$T/home/lna/ws/lnatest/_out/$id/SHA256SUMS" 2>&1)"; fails=$((fails + 1)); fi
+# L-17: a job's own APK installs from where its artifact: line says, no pull and upload
+check "install: a job's artifact straight from _out/<id>/" 0 "RESULT device install pass exit=0 sha256=$a1" \
+  device fakeavd install "_out/$id/HProj/app/build/outputs/apk/debug/app-debug.apk"
+out="$(J gradle HProj :app:assembleDebug)"
+if [[ "$out" != *"apk from an earlier job"* && "$out" == *"artifact: "*"sha256=$a1"* ]]; then echo "PASS build: only a test job names APKs it did not rebuild"
+else echo "FAIL build earlier APKs: $(grep -E '^(artifact|apk from)' <<< "$out")"; fails=$((fails + 1)); fi
+# L-16: the tests of test tasks Gradle did not run now (UP-TO-DATE, FROM-CACHE) are counted apart, never twice
+U="$T/home/lna/ws/lnatest/UProj"; mkdir -p "$U/lib/build/test-results/test" "$U/app/build/test-results/testDebugUnitTest"
+echo '<testsuite name="a" tests="4" failures="0" errors="0"></testsuite>' > "$U/lib/build/test-results/test/TEST-a.xml"
+echo '<testsuite name="b" tests="3" failures="0" errors="0"></testsuite>' > "$U/app/build/test-results/testDebugUnitTest/TEST-b.xml"
+touch -d 2020-01-01 "$U/lib/build/test-results/test/TEST-a.xml" "$U/app/build/test-results/testDebugUnitTest/TEST-b.xml"
+cat > "$U/gradlew" <<'EOF'
+#!/bin/sh
+echo "> Task :lib:test UP-TO-DATE"
+echo "> Task :app:testDebugUnitTest FROM-CACHE"
+touch app/build/test-results/testDebugUnitTest/TEST-b.xml          # the build cache gives its files back now
+echo "> Task :..:test UP-TO-DATE"
+[ "$MODE" = all-old ] && { echo "BUILD SUCCESSFUL"; exit 0; }
+echo "> Task :core:test"
+mkdir -p core/build/test-results/test
+echo '<testsuite name="c" tests="2" failures="0" errors="0"></testsuite>' > core/build/test-results/test/TEST-c.xml
+echo "BUILD SUCCESSFUL"
+EOF
+check "tests: up-to-date and cached test tasks counted apart" 0 \
+  "tests: 2 run, 0 failed; 7 more in 2 test tasks Gradle did not run now (up to date or from the build cache; they passed when they last ran)" \
+  gradle UProj :lib:test :app:testDebugUnitTest :core:test
+if grep -q "^RESULT .* pass exit=0 .* tests=2 failed=0 uptodate=7$" "$T/home/lna/logs/$(ls -t "$T/home/lna/logs" | grep -m1 gradle)"
+then echo "PASS tests: RESULT tests=2 failed=0 uptodate=7"
+else echo "FAIL tests RESULT: $(grep ^RESULT "$T/home/lna/logs/$(ls -t "$T/home/lna/logs" | grep -m1 gradle)")"; fails=$((fails + 1)); fi
+touch -d 2020-01-01 "$U/core/build/test-results/test/TEST-c.xml"          # from a job long ago
+check "tests: a job whose test tasks were all up to date still counts" 0 " tests=0 failed=0 uptodate=7" \
+  gradle UProj env=MODE=all-old :lib:test :app:testDebugUnitTest
+# L-18: a test job with install=replace: AGP's install meets the app signed with another key; lna uninstalls it for the
+# session and runs the test once more (install=replace is lna's word: never passed to Gradle)
+R="$T/home/lna/ws/lnatest/RProj"; mkdir -p "$R"
+printf '#!/bin/sh
+echo "GRADLEW $*" >> "%s/replace.calls"
+if [ -e "%s/sdk/platform-tools/adb.incompatible" ]; then
+  echo "com.android.ddmlib.InstallException: INSTALL_FAILED_UPDATE_INCOMPATIBLE: Package a.b signatures do not match previously installed version; ignoring!"
+  echo "BUILD FAILED in 1s"; exit 1
+fi
+echo "BUILD SUCCESSFUL"
+' "$T" "$T" > "$R/gradlew"
+touch "$T/sdk/platform-tools/adb.incompatible"
+check "test install=replace: the other key's app uninstalled, the test run once more" 0 \
+  "replace: a.b on fakeavd was signed with another key; uninstalled it for this session (the AVD boots -read-only: an app stored in it is back after avd stop): Success; testing again" \
+  test RProj fakeavd install=replace
+if [[ "$(grep -c GRADLEW "$T/replace.calls")" == 2 ]] && ! grep -q "install=replace" "$T/replace.calls" && grep -q connectedDebugAndroidTest "$T/replace.calls"
+then echo "PASS test install=replace: two Gradle runs, the default task kept, the word never reaches Gradle"
+else echo "FAIL test install=replace: $(cat "$T/replace.calls")"; fails=$((fails + 1)); fi
+touch "$T/sdk/platform-tools/adb.incompatible"; : > "$T/replace.calls"
+check "test without install=replace: the failure stands, Gradle runs once" 1 "INSTALL_FAILED_UPDATE_INCOMPATIBLE" test RProj fakeavd
+[[ "$(grep -c GRADLEW "$T/replace.calls")" == 1 ]] && echo "PASS test without install=replace: one Gradle run" \
+  || { echo "FAIL test without install=replace: $(cat "$T/replace.calls")"; fails=$((fails + 1)); }
+# as seen on the SERVER after a failed run: the other key's app was gone already (DELETE_FAILED_INTERNAL_ERROR)
+touch "$T/sdk/platform-tools/adb.incompatible" "$T/sdk/platform-tools/adb.uninstall-missing"
+check "test install=replace: the other key's app already gone after the failed run: tested again, pass" 0 \
+  "replace: a.b on fakeavd was signed with another key and is no longer installed: nothing to uninstall; testing again" \
+  test RProj fakeavd install=replace
+touch "$T/sdk/platform-tools/adb.incompatible" "$T/sdk/platform-tools/adb.listed"; : > "$T/replace.calls"
+check "test install=replace: an uninstall that fails while the app is still listed: not tested again" 1 \
+  "uninstalling it failed: Failure [DELETE_FAILED_INTERNAL_ERROR]; not testing again" test RProj fakeavd install=replace
+[[ "$(grep -c GRADLEW "$T/replace.calls")" == 1 ]] && echo "PASS test install=replace, uninstall failed: one Gradle run" \
+  || { echo "FAIL test install=replace, uninstall failed: $(cat "$T/replace.calls")"; fails=$((fails + 1)); }
+rm -f "$T/sdk/platform-tools/adb.incompatible" "$T/sdk/platform-tools/adb.listed" "$T/sdk/platform-tools/adb.uninstall-missing"
 # SDK packages: installed means package.xml (or source.properties); a folder an install left with only
 # .installer is "unfinished": not listed as installed, moved aside (sdk-half/) before installing it again,
 # never while it may still be written (changed in the last 30 minutes)
@@ -594,7 +757,7 @@ cp "$T/lna.conf.base" "$T/local.conf"
 
 HOME="$T/home" LNA_HOME="$T/home/lna" LNA_CONF="$T/local.conf" ANDROID_HOME="$T/sdk" ANDROID_AVD_HOME="$T/avdhome" \
   LNA_PEER=lnatest python3 -I -B - "$JOB" <<'PY' || fails=$((fails + 1))
-import importlib, importlib.machinery, importlib.util, os, sys, time, types
+import hashlib, importlib, importlib.machinery, importlib.util, os, sys, time, types
 spec = importlib.util.spec_from_loader("lnajob", importlib.machinery.SourceFileLoader("lnajob", sys.argv[1]))
 entry = importlib.util.module_from_spec(spec); spec.loader.exec_module(entry)   # loads the package lna_job
 MODS = [importlib.import_module(f"lna_job.{n}") for n in sys.modules["lna_job"].MODULES]
@@ -634,8 +797,37 @@ names = sorted(str(n) for _, n in m.build_dirs(proj))
 ok("build dirs: in-tree and relocated, no deep or symlinked ones",
    names == ["Proj/app/build", "_tmp/myapp-build-abc/app-android", "_tmp/myapp-build-abc/core-lib"])
 arts = m.collect(proj, time.time() - 5)
-ok("collect returns both APKs", len(arts) == 2 and any("_tmp/myapp-build-abc/app-android" in a for a in arts))
+ok("collect returns both APKs", len(arts) == 2 and any("_tmp/myapp-build-abc/app-android" in a for a, _, _ in arts))
+ok("collect: each package's sha256 and size, from the copy in _out",
+   all(h == hashlib.sha256((m.WS / a).read_bytes()).hexdigest() and n == (m.WS / a).stat().st_size
+       for a, h, n in arts))
 ok("test summary reads the relocated XML", m.test_summary(proj, time.time() - 5) == (5, 1, ["a.X#t1"]))
+nr = m.not_run_tests(proj, "> Task :core-lib:test UP-TO-DATE\n> Task :x:..:test UP-TO-DATE\n> Task :evil:test UP-TO-DATE\n")
+ok("L-16: a relocated build's up-to-date test task is matched by its last name, never through .. or a link",
+   nr[:3] == (5, 1, 1) and m.test_summary(proj, time.time() - 5, skip=nr[3]) == (0, 0, []))
+# S-4: what the box can plant in a build's path, or under _out, is never followed
+outside = m.HOME / "outside"; (outside / "apk" / "debug").mkdir(parents=True)
+(outside / "apk" / "debug" / "stolen.apk").write_text("another peer's")
+(proj / "lib" / "build").mkdir(parents=True); os.symlink(outside, proj / "lib" / "build" / "outputs")
+(outside / "app" / "build").mkdir(parents=True); os.symlink(outside, outside / "app" / "build" / "outputs")
+os.symlink(outside, m.WS / "LinkProj")
+arts = m.collect(proj, time.time() - 5) + m.collect(m.WS / "LinkProj", time.time() - 5)
+in_tree = sorted(a for a, _, _ in arts if "/_tmp/" not in a)        # build_dirs adds the box's /tmp builds each time
+ok("S-4: collect never copies through a link in a build's path or at the project's name",
+   in_tree == ["_out/test-job/Proj/app/build/outputs/apk/in-tree.apk"] and not list(m.OUT.glob("*/**/stolen.apk")))
+if in_tree != ["_out/test-job/Proj/app/build/outputs/apk/in-tree.apk"]:
+    print("     collected:", [a for a, _, _ in arts])
+m.JOB_ID = "s4-job"; (m.OUT / "s4-job").mkdir()
+os.symlink(outside, m.OUT / "s4-job" / "sub"); os.symlink(outside / "target.txt", m.OUT / "s4-job" / "f.txt")
+m.out_write("sub/x.txt", "data"); m.out_write("f.txt", b"new")
+ok("S-4: a link under _out/<id>/ is replaced by a folder or a file, its target untouched",
+   not (outside / "x.txt").exists() and not (outside / "target.txt").exists()
+   and (m.OUT / "s4-job" / "sub").is_dir() and not (m.OUT / "s4-job" / "sub").is_symlink()
+   and (m.OUT / "s4-job" / "f.txt").read_text() == "new" and not (m.OUT / "s4-job" / "f.txt").is_symlink())
+fifo = proj / "app" / "build" / "outputs" / "apk" / "fifo.apk"; os.mkfifo(fifo)
+t0 = time.time(); r = m.out_copy(fifo.relative_to(m.WS), "fifo.apk", root=m.WS, want_hash=True)
+ok("S-4: a FIFO at an APK's name is skipped, never waited on", r is None and time.time() - t0 < 5)
+fifo.unlink(); m.JOB_ID = "test-job"
 ok("gradle args drop --console=plain, keep --max-workers",
    m.gradle_args(["--console=plain", "--max-workers=2", ":app:test"]) == ["--max-workers=2", ":app:test"])
 env, rest = m.split_env(["env=FIXTURES=src/x", ":a:test", "env=MODE=fast"])
@@ -732,6 +924,53 @@ except m.Refuse as e:
     ok("adb for a serial lna does not run: refused, never this host's server", "no AVD of lna runs as emulator-5590" in str(e)
        and m.adb_state("emulator-5590") == "" and m.console("emulator-5590", "kill")[0] == 1
        and "emulator-5590" not in (m.SDK / "platform-tools" / "adb.calls").read_text())
+# L-19: whatever stops an AVD writes why before it goes (emus/stopped/, not a running AVD's emus/*.json);
+# a later refusal for that serial or AVD quotes it
+import subprocess
+sp = subprocess.Popen(["sleep", "30"], start_new_session=True)
+m.emu_save("stopme", {"avd": "stopme", "peer": "lnatest", "pid": sp.pid, "port": 5562, "serial": "emulator-5562",
+                      "started": time.time() - 60, "last_used": time.time()})
+m.emu_stop("stopme", wait_s=1, why="avd stop by CLIENT lnatest"); sp.wait()
+try:
+    m.adb_argv("emulator-5562", "shell", "id"); ok("L-19: a refusal for a stopped serial quotes why", False)
+except m.Refuse as e:
+    ok("L-19: a refusal for a stopped serial quotes why it stopped and when",
+       "no AVD of lna runs as emulator-5562 (any more): avd stopme stopped at " in str(e)
+       and str(e).endswith(": avd stop by CLIENT lnatest; avd start stopme again"))
+ok("L-19: the stop record is not a running AVD's state", not (m.EMUS / "stopme.json").exists()
+   and all(m.emu_state(f.stem) is None or f.stem != "stopme" for f in m.EMUS.glob("*.json")))
+# L-14: an emulator lna had to kill leaves its pid locks; emu_stop removes them once its processes are gone
+(m.HOME / "avdk").mkdir(); (m.HOME / "avdk" / "x.lock").write_bytes(b"4\0")
+sp = subprocess.Popen(["sleep", "30"], start_new_session=True)
+m.emu_save("stopme", {"avd": "stopme", "peer": "lnatest", "pid": sp.pid, "port": 5562, "serial": "emulator-5562",
+                      "started": time.time() - 60, "last_used": time.time()})
+keep_dir, m.avd_dir = m.avd_dir, (lambda avd: m.HOME / "avdk" if avd == "stopme" else keep_dir(avd))
+ok("L-14: after a kill, emu_stop removes the emulator's pid locks", m.emu_stop("stopme", wait_s=1) == "killed"
+   and not (m.HOME / "avdk" / "x.lock").exists()
+   and "stopme stale emulator locks removed (lna killed its emulator" in (m.LOGS / "avd-changes.log").read_text())
+m.avd_dir = keep_dir; sp.wait()
+gone = subprocess.Popen(["true"]); gone.wait()                 # an emulator that ended with nobody asking lna
+elog = m.LOGS / "emu-selfexit.log"; elog.write_text("ERROR    | from an earlier start\n")
+off = elog.stat().st_size
+with open(elog, "a") as f:
+    f.write("ERROR    | Failed to bind to texture: invalid color buffer\n2026-12-15 10:00:00 lna-emud: the emulator exited 0\n")
+m.emu_save("selfexit", {"avd": "selfexit", "peer": "lnatest", "pid": gone.pid, "port": 5564, "serial": "emulator-5564",
+                        "started": time.time(), "last_used": time.time(), "log_from": off})
+first = m.emu_state("selfexit") is None and m.last_stop("selfexit")
+again = m.emu_save("selfexit", {"avd": "selfexit", "pid": gone.pid, "serial": "emulator-5564", "started": 0}) or m.emu_state("selfexit")
+r = m.last_stop("selfexit")
+ok("L-19: an AVD that ended by itself: said so, its exit code, its last errors since this start, in errors.log",
+   bool(first) and r == first and "exited without a stop from lna" in r["why"] and "exit code 0" in r["why"]
+   and "Failed to bind to texture" in r["why"] and "earlier start" not in r["why"]
+   and "lna-job AVD peer=lnatest" in (m.LOGS / "errors.log").read_text()
+   and "avd selfexit (emulator-5564, lnatest) the emulator exited without a stop" in (m.LOGS / "errors.log").read_text())
+if m.emu_state("localavd") is None:
+    m.note_stop("localavd", {"serial": "emulator-5560", "peer": "lnatest", "started": 0}, "stopped by lna: a test reason")
+    try:
+        m.my_emu("localavd"); ok("L-19: a device job on a stopped AVD quotes why it stopped", False)
+    except m.Refuse as e:
+        ok("L-19: a device job on a stopped AVD quotes why it stopped", "is not running (avd start localavd); avd localavd "
+           "stopped at " in str(e) and "a test reason" in str(e))
 # an AVD whose guest never accepts this host's adb key: refused with the cause, stopped, not 10 min of waiting
 (m.SDK / "platform-tools" / "adb.state").write_text("unauthorized\n")
 (m.SDK / "emulator" / "emulator.stay").write_text("")
@@ -1019,6 +1258,75 @@ finally:
 sys.exit(1 if bad else 0)
 PY
 
+# L-21: lna-boxd's relay while nobody serves its socket: an adb device-tracking request is held, quietly, and sent on
+# once the socket is served; any other request is closed at once
+python3 -I -B - "$(dirname "$JOB")/lna-boxd" "$T" <<'PY' || fails=$((fails + 1))
+import os, socket, subprocess, sys, time
+boxd, T = sys.argv[1], sys.argv[2]
+bad = 0
+def ok(name, cond):
+    global bad
+    print(("PASS " if cond else "FAIL ") + name); bad += 0 if cond else 1
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+os.makedirs(f"{T}/relay", exist_ok=True); up_path = f"{T}/relay/adb.sock"     # held only on a relay to adb.sock
+if os.path.exists(up_path):
+    os.unlink(up_path)
+d = subprocess.Popen([sys.executable, "-I", boxd, f"{T}/relay-boxd.sock", "3600", f"--relay={port}={up_path}"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(50):
+        try:
+            socket.create_connection(("127.0.0.1", port), 1).close(); break
+        except OSError:
+            time.sleep(0.1)
+    other = socket.create_connection(("127.0.0.1", port), 5); other.sendall(b"000chost:version")
+    other.settimeout(7); t0 = time.time()
+    ok("L-21: relay, nobody serving: another request is closed at once", other.recv(10) == b"" and time.time() - t0 < 6.5)
+    other.close()
+    c = socket.create_connection(("127.0.0.1", port), 5); c.sendall(b"0014host:track-devices-l")
+    c.settimeout(2)
+    try:
+        c.recv(10); quiet = False
+    except socket.timeout:
+        quiet = True
+    ok("L-21: relay, nobody serving: a device-tracking request is held, quietly", quiet)
+    srv = socket.socket(socket.AF_UNIX); srv.bind(up_path); srv.listen(1); srv.settimeout(5)
+    u, _ = srv.accept(); u.settimeout(5)
+    got = b""
+    while len(got) < 24:
+        got += u.recv(64)
+    u.sendall(b"OKAY0000"); c.settimeout(5)
+    ok("L-21: once the socket is served, the held request is sent on and answered",
+       got == b"0014host:track-devices-l" and c.recv(8) == b"OKAY0000")
+    c.close(); u.close(); srv.close()
+finally:
+    d.kill()
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+d = subprocess.Popen([sys.executable, "-I", boxd, f"{T}/relay-boxd2.sock", "3600", f"--relay={port}={T}/relay-net.sock"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(50):
+        try:
+            socket.create_connection(("127.0.0.1", port), 1).close(); break
+        except OSError:
+            time.sleep(0.1)
+    c = socket.create_connection(("127.0.0.1", port), 5); c.settimeout(3); t0 = time.time()
+    c.sendall(b"0012host:track-devices")
+    try:
+        closed = c.recv(10) == b"" and time.time() - t0 < 2.5
+    except ConnectionResetError:                 # closed before the request came in: a reset, as quick
+        closed = time.time() - t0 < 2.5
+    except OSError:
+        closed = False
+    ok("L-21: a relay to another socket (the proxy's) holds nothing: closed at once", closed)
+    c.close()
+finally:
+    d.kill()
+sys.exit(1 if bad else 0)
+PY
+
 # A real box (bubblewrap), where this machine can run one: cancel stops a quiet build before the gradle
 # lock is free, and box stop answers only once the box has exited.
 if command -v bwrap >/dev/null && bwrap --ro-bind / / --unshare-pid true 2>/dev/null; then
@@ -1271,7 +1579,8 @@ then echo "PASS errors.log: a crash is reported in one line and logged with its 
 else echo "FAIL errors.log: crash (exit $rc): $(echo "$out" | tail -2)"; fails=$((fails + 1)); fi
 if ! grep -vqE '^([0-9]{4}-[0-9]{2}-[0-9]{2} |    )' "$E"; then echo "PASS errors.log: every line is an entry or indented under one"
 else echo "FAIL errors.log: a stray line: $(grep -vE '^([0-9]{4}-[0-9]{2}-[0-9]{2} |    )' "$E" | head -2)"; fails=$((fails + 1)); fi
-check "status: the errors of the last day, by kind" 0 "errors logged on $(hostname) in the last 24 h ($T/home/lna/logs/errors.log): ERROR 1, FAIL" status
+check "status: the errors of the last day, by kind" 0 "errors logged on $(hostname) in the last 24 h ($T/home/lna/logs/errors.log): AVD " status
+check "status: the errors by kind, in order"   0 ", ERROR 1, FAIL " status      # AVD: how many fake emulators exited by themselves varies
 if grep -q "lna-ssh-gate DOWN peer='lnatest' ssh:10.0.0.9 request='ping': DOWN lna-server is not running" "$T/dhome/logs/errors.log" \
    && grep -q "lna-server DENY: bad or missing token" "$T/dhome/logs/errors.log"
 then echo "PASS errors.log: the gate's DOWN and the server's DENY"
@@ -1295,6 +1604,54 @@ if [[ $rc == 2 && "$out" == *"avd skinavd did not start: the emulator exited (co
 then echo "PASS avd start: an emulator that exits names its cause (a skin folder that is gone) and who fixes it"
 else echo "FAIL avd start: emulator exit cause (exit $rc): $out"; fails=$((fails + 1)); fi
 rm -rf "$T/avdhome/skinavd.avd" "$T/avdhome/skinavd.ini"
+# L-14: an emulator that finds its AVD's lock held. With nothing running that AVD, lna removes the emulator's pid locks
+# in its folder (logged) and starts it once more; never an empty flock file, a link, a file of other words, or a lock
+# while an emulator runs that AVD outside lna
+L="$T/avdhome/lockavd.avd"; mkdir -p "$L"; printf 'path=%s\n' "$L" > "$T/avdhome/lockavd.ini"
+printf 'image.sysdir.1=system-images/android-36/google_apis/x86_64/\n' > "$L/config.ini"
+plant() { printf '5\0' > "$L/snapshot.lock.lock"; printf '7\0' > "$L/hardware-qemu.ini.lock"; }
+plant; : > "$L/multiinstance.lock"; echo keep > "$T/victim.lock"; ln -s "$T/victim.lock" "$L/evil.lock"; echo hello > "$L/notes.lock"
+cp "$T/local.conf" "$T/local.keep4"; printf 'LNA_HOLD=off\n' >> "$T/local.conf"
+touch "$T/sdk/emulator/emulator.stay"
+absent() { seq 5554 2 5584 > "$T/sdk/platform-tools/adb.absent"; }      # no port answers until an emulator runs
+absent; out="$(J avd start lockavd)"; rc=$?
+if [[ $rc == 0 && "$out" == *"nothing runs that AVD, so lna removed hardware-qemu.ini.lock, snapshot.lock.lock (logged in avd-changes.log) and starts it once more"* \
+      && "$out" == *"avd lockavd booted as "* && -e "$L/multiinstance.lock" && -L "$L/evil.lock" && -e "$L/notes.lock" \
+      && "$(cat "$T/victim.lock")" == keep && ! -e "$L/snapshot.lock.lock" ]] \
+   && grep -q "lockavd stale emulator locks removed (avd start: the emulator found its lock held): hardware-qemu.ini.lock (pid 7, .*), snapshot.lock.lock (pid 5, " "$T/home/lna/logs/avd-changes.log"
+then echo "PASS avd start: a lock an earlier emulator left is removed (only the pid locks), logged, and the AVD boots"
+else echo "FAIL avd start with a stale lock (exit $rc): $out"; ls -la "$L"; fails=$((fails + 1)); fi
+J avd stop lockavd >/dev/null
+plant; absent; ( exec -a qemu-system-x86_64 python3 -I -c 'import time; time.sleep(30)' -avd lockavd ) & QPID=$!
+sleep 0.5
+check "avd start: a lock held by an emulator outside lna is never removed" 2 \
+  "The emulator found a lock in that AVD's folder held (L-14): lna removed nothing, since an emulator runs that AVD outside lna (pid $QPID): its lock is not stale; its lock files now: hardware-qemu.ini.lock (pid 7, " \
+  avd start lockavd
+kill "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null
+[[ -e "$L/snapshot.lock.lock" ]] && echo "PASS avd start: the outside emulator's locks stay" || { echo "FAIL avd start: removed a held lock"; fails=$((fails + 1)); }
+touch "$T/sdk/emulator/lock.always"
+check "avd start: a lock that does not go after its removal: refused, naming what was tried" 2 \
+  "lna had removed hardware-qemu.ini.lock, snapshot.lock.lock, and it still did not start. Only $(hostname)'s user can look further" \
+  avd start lockavd
+rm -f "$T/sdk/emulator/lock.always" "$T/sdk/emulator/emulator.stay" "$T/sdk/platform-tools/adb.absent"; cp "$T/local.keep4" "$T/local.conf"
+rm -rf "$L" "$T/avdhome/lockavd.ini"
+# L-15: a -read-only boot disables the image's setup app for the session and closes a "not responding" dialog that
+# has the focus; an instrumented run closes one that came up later
+touch "$T/sdk/emulator/emulator.stay" "$T/sdk/platform-tools/adb.sdksetup" "$T/sdk/platform-tools/adb.anr"
+: > "$T/sdk/platform-tools/adb.calls"
+check "avd start: the setup app disabled, a 'not responding' dialog closed, this session only" 0 \
+  "; com.google.android.googlesdksetup disabled; a 'not responding' dialog of com.android.systemui had the focus: closed (CLOSE_SYSTEM_DIALOGS, HOME) (this session only: the AVD's data is unchanged)" \
+  avd start localavd
+if grep -q "shell pm disable-user --user 0 com.google.android.googlesdksetup" "$T/sdk/platform-tools/adb.calls" \
+   && grep -q "shell am force-stop com.google.android.googlesdksetup" "$T/sdk/platform-tools/adb.calls"
+then echo "PASS avd start: pm disable-user and force-stop of the setup app"
+else echo "FAIL avd start setup app: $(grep -c googlesdksetup "$T/sdk/platform-tools/adb.calls") calls"; fails=$((fails + 1)); fi
+J avd stop localavd >/dev/null
+rm -f "$T/sdk/emulator/emulator.stay" "$T/sdk/platform-tools/adb.sdksetup"; touch "$T/sdk/platform-tools/adb.anr"
+check "instrument: a 'not responding' dialog that came up later is closed before the run" 1 \
+  "a 'not responding' dialog of com.android.systemui had the focus: closed (CLOSE_SYSTEM_DIALOGS, HOME)" \
+  device fakeavd instrument a.b.test/androidx.test.runner.AndroidJUnitRunner
+rm -f "$T/sdk/platform-tools/adb.anr"
 
 # SETTINGS.md names every key lna reads from lna.local.conf: lna-job's, lna-server.sh's, the gate's, the client's, the installers'
 R="$(dirname "$(dirname "$JOB")")"

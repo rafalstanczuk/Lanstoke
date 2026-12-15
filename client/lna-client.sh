@@ -20,7 +20,7 @@
 #   lna-client.sh build <local-dir> <gradle tasks/flags...>
 #   lna-client.sh itest <local-dir> <avd> [tasks/flags...]
 #   lna-client.sh shot  <avd> <local-dir>
-#   lna-client.sh install <avd> [queryable] <local.apk>...   upload APKs built here (to _in/) and install them
+#   lna-client.sh install <avd> [queryable] [replace] <local.apk>...   upload APKs built here (to _in/) and install them
 #                                                (queryable: --force-queryable, for the Orchestrator's two APKs)
 #   lna-client.sh run <local-dir> <job words...>  any job, then pull its _out/<id> (logs, errors.txt, logcat.txt)
 #   lna-client.sh --where | --addr <server-ip> <...>
@@ -556,10 +556,11 @@ case "${1:-}" in
          shift; d="${1:?usage: run <local-dir> <job words...>}"; shift
          [[ $# -ge 1 ]] || { echo "usage: run <local-dir> <job words...>"; exit 2; }
          run_and_pull "$d" "$@";;
-  install) # install <avd> [queryable] <local.apk>...  = upload APKs built here to _in/ in your workspace + install each
-         shift; avd="${1:?usage: install <avd> [queryable] <local.apk>...}"; shift
-         q=(); [[ "${1:-}" == queryable ]] && { q=(queryable); shift; }
-         [[ $# -ge 1 ]] || { echo "usage: install <avd> [queryable] <local.apk>..."; exit 2; }
+  install) # install <avd> [queryable] [replace] <local.apk>...  = upload APKs built here to _in/ in your workspace + install each
+         # replace: the same app signed with another key is uninstalled for this session first (L-18)
+         shift; avd="${1:?usage: install <avd> [queryable] [replace] <local.apk>...}"; shift
+         q=(); while [[ "${1:-}" == queryable || "${1:-}" == replace ]]; do [[ " ${q[*]-} " == *" $1 "* ]] || q+=("$1"); shift; done
+         [[ $# -ge 1 ]] || { echo "usage: install <avd> [queryable] [replace] <local.apk>..."; exit 2; }
          for f in "$@"; do
            b="$(basename "$f")"
            [[ -f "$f" && "$b" =~ ^[A-Za-z0-9._-]{1,120}\.apk$ ]] || { echo "not an .apk with a plain name: $f"; exit 2; }
