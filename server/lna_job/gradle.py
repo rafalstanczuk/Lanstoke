@@ -4,7 +4,6 @@
 import contextlib
 import os
 import re
-import shutil
 import time
 from pathlib import Path
 
@@ -111,11 +110,16 @@ def build_dirs(proj):
     return dirs
 
 
+PACKAGES = (".apk", ".aab", ".aar")
+
+
 def collect(proj, t0):
-    """Copy this job's fresh build outputs into _out/<id>/ and list the packages."""
-    dest = settings.OUT / jobio.JOB_ID
-    found = []
+    """Copy this job's fresh build outputs into _out/<id>/; the packages as (path, sha256, size), their hashes also
+    in _out/<id>/SHA256SUMS (sha256sum -c, paths from that folder). Each file is read from the workspace (or the
+    box's /tmp) and written to _out following no link (S-4); a package is hashed from the bytes copied."""
+    found, sums = [], []
     for build, name in build_dirs(proj):
+        root = settings.BOX_TMP if build.is_relative_to(settings.BOX_TMP) else settings.WS
         for sub in ("outputs/apk", "outputs/bundle", "outputs/aar", "outputs/androidTest-results",
                     "outputs/connected_android_test_additional_output", "reports", "test-results"):
             src = build / sub
@@ -124,30 +128,115 @@ def collect(proj, t0):
             for f in src.rglob("*"):
                 if f.is_file() and not f.is_symlink() and f.stat().st_mtime >= t0 - 1:
                     rel = name / f.relative_to(build)
-                    (dest / rel).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(f, dest / rel)
-                    if f.suffix in (".apk", ".aab", ".aar"):
-                        found.append(str(Path("_out") / jobio.JOB_ID / rel))
+                    pkg = f.suffix in PACKAGES
+                    copied = jobio.out_copy(f.relative_to(root), rel, root=root, want_hash=pkg)
+                    if copied and pkg:                                   # the copy that comes back
+                        hexd, size, secs = copied
+                        jobio.hashed(size, secs)
+                        found.append((str(Path("_out") / jobio.JOB_ID / rel), hexd, size))
+                        sums.append(f"{hexd}  {rel}\n")
+    if sums:
+        jobio.out_write("SHA256SUMS", "".join(sums))
     return found
 
 
-def test_summary(proj, t0):
+def earlier_apks(proj, t0, limit=20):
+    """A test job's APKs that this job did not rebuild: what an earlier build left in outputs/apk, and what the
+    test task installed then (AGP uninstalls them after the run, so the AVD cannot be asked afterwards).
+    [(where, sha256, size)], at most `limit`, and how many more."""
+    found = []
+    for build, name in build_dirs(proj):
+        root = settings.BOX_TMP if build.is_relative_to(settings.BOX_TMP) else settings.WS
+        src = build / "outputs" / "apk"
+        if not src.is_dir() or src.is_symlink():
+            continue
+        for f in sorted(src.rglob("*.apk")):
+            if f.is_file() and not f.is_symlink() and f.stat().st_mtime < t0 - 1:
+                found.append((str(name / f.relative_to(build)), f, root))
+    hashed = []
+    for where, f, root in found[:limit]:
+        try:
+            hashed.append((where, *jobio.sha256_file(f, root=root)))      # following no link (S-4)
+        except OSError:
+            continue
+    return hashed, max(0, len(found) - limit)
+
+
+def suite_counts(x):
+    """(tests, failures + errors, failed Class#method names) of one TEST-*.xml. A JVM test task writes one
+    <testsuite> a file; AGP's connected tests write one file a device, a <testsuites> root over a <testsuite> for
+    each class (on the SERVER: 209 tests, of which only the first class's 2 were counted). The root's totals count
+    when it has them, else the sum of every <testsuite>."""
+    txt = x.read_text(errors="replace")[:20_000_000]
+    g = lambda tag, k: int((re.search(rf'\b{k}="(\d+)"', tag) or [0, 0])[1])
+    root = re.search(r"<testsuites\b[^>]*>", txt)
+    tags = ([root.group(0)] if root and re.search(r'\btests="\d+"', root.group(0))
+            else [s.group(0) for s in re.finditer(r"<testsuite\b[^>]*>", txt)])
+    tests = sum(g(t, "tests") for t in tags)
+    fails = sum(g(t, "failures") + g(t, "errors") for t in tags)
+    names = [f"{tc.group(2)}#{tc.group(1)}"
+             for tc in re.finditer(r'<testcase name="([^"]+)" classname="([^"]+)"[^>]*>\s*<(failure|error)', txt)]
+    return tests, fails, names
+
+
+def test_summary(proj, t0, skip=()):
+    """The tests this job ran: the TEST-*.xml written since it started, but those of test tasks Gradle did not
+    run now (skip: their files, from not_run_tests, whatever their time: a task from the build cache gets its
+    files back now)."""
     tests = fails = 0
     failed = []
     xmls = [x for b, _ in build_dirs(proj) for sub in ("test-results", "outputs") if (b / sub).is_dir()
             for x in (b / sub).rglob("TEST-*.xml")]
     for x in xmls:
-        if x.is_symlink() or x.stat().st_mtime < t0 - 1:
+        if x.is_symlink() or x.stat().st_mtime < t0 - 1 or x in skip:
             continue
-        txt = x.read_text(errors="replace")[:500000]
-        m = re.search(r"<testsuite\b[^>]*>", txt)
-        if m:
-            g = lambda k: int((re.search(rf'\b{k}="(\d+)"', m.group(0)) or [0, 0])[1])
-            tests += g("tests")
-            fails += g("failures") + g("errors")
-        for tc in re.finditer(r'<testcase name="([^"]+)" classname="([^"]+)"[^>]*>\s*<(failure|error)', txt):
-            failed.append(f"{tc.group(2)}#{tc.group(1)}")
+        n, f, names = suite_counts(x)
+        tests, fails = tests + n, fails + f
+        failed += names
     return tests, fails, failed[:20]
+
+
+# a task Gradle did not run now (--console=plain prints its outcome after its path); L-16
+NOT_RUN_TASK = re.compile(r"^> Task ((?::[A-Za-z0-9_.-]+)*):([A-Za-z][A-Za-z0-9_]*) (UP-TO-DATE|FROM-CACHE)$")
+
+
+def not_run_tests(proj, log_text):
+    """Tests in the test tasks this job's Gradle found up to date or took from the build cache: their
+    test-results/<task>/TEST-*.xml, from the last time they ran. The task's project path (from the log, which
+    the box writes) is only matched against build_dirs(), never made into a path: :a:b is <project>/a/b/build,
+    and a build moved into the box's /tmp is matched by its last name. (tests, failed, tasks, {files})."""
+    dirs = build_dirs(proj)
+    tests = fails = tasks = 0
+    files, seen = set(), set()
+    for line in log_text.splitlines():
+        m = NOT_RUN_TASK.match(line.strip())
+        if not m or m.group(0) in seen:
+            continue
+        seen.add(m.group(0))
+        segs = tuple(s for s in m.group(1).split(":") if s)
+        if any(s in (".", "..") for s in segs):
+            continue
+        for b, name in dirs:
+            if name.parts[:1] == ("_tmp",):                  # moved into the box's /tmp: its last name
+                if not (segs and b.name == segs[-1]):
+                    continue
+            elif b.parent.relative_to(proj).parts != segs:   # :a:b is <project>/a/b/build
+                continue
+            d = b / "test-results" / m.group(2)
+            if (b / "test-results").is_symlink() or d.is_symlink() or not d.is_dir():
+                continue
+            found = []
+            for root, _, names in os.walk(d):                # never follows a link
+                found += [Path(root) / n for n in names if n.startswith("TEST-") and n.endswith(".xml")
+                          and not (Path(root) / n).is_symlink() and (Path(root) / n).is_file()]
+            if found:
+                tasks += 1
+                for x in found:
+                    n, f, _ = suite_counts(x)
+                    tests, fails = tests + n, fails + f
+                    files.add(x)
+                break
+    return tests, fails, tasks, files
 
 
 ERROR_LINE = re.compile(r"^(e: |> Task \S+ FAILED|Execution failed for task|FAILURE: |BUILD FAILED|ERROR:|"
@@ -260,7 +349,7 @@ def test_bridge(serial, adb_target):
         yield
 
 
-def do_gradle(proj_name, args, serial=None, kind="gradle"):
+def do_gradle(proj_name, args, serial=None, kind="gradle", replace=False):
     proj = jobio.project_dir(proj_name)
     env, rest = split_env(args)
     gargs = gradle_args(rest)
@@ -308,6 +397,24 @@ def do_gradle(proj_name, args, serial=None, kind="gradle"):
                 log_from = (settings.LOGS / f"{jobio.JOB_ID}.log").stat().st_size
                 rc = box.box_run([str(proj / "gradlew"), "--console=plain", *gargs], proj, box.box_env(serial, env),
                              int(settings.CONF["LNA_GRADLE_MAX_MIN"]) * 60)
+            # install=replace (L-18): an app on the AVD signed with another key goes for this session, and the test
+            # runs once more; at most twice (the app, then its test APK), as the SDK's own retry above
+            for _ in range(2):
+                pkg = devices.incompatible_pkg(jobio.job_log(log_from)) if rc not in (0, 124, 255) and replace else None
+                if not pkg:
+                    break
+                gone, note = devices.replace_uninstall(serial, pkg, (emu.state_of_serial(serial) or {}).get("avd", serial))
+                jobio.say(note + ("; testing again" if gone else "; not testing again"))
+                if not gone:
+                    break
+                jobio.LOGF.flush()
+                log_from = (settings.LOGS / f"{jobio.JOB_ID}.log").stat().st_size
+                rc = box.box_run([str(proj / "gradlew"), "--console=plain", *gargs], proj, box.box_env(serial, env),
+                                 int(settings.CONF["LNA_GRADLE_MAX_MIN"]) * 60)
+            if serial and rc not in (0, 124, 255) and not replace and (
+                    pkg := devices.incompatible_pkg(jobio.job_log(log_from))):
+                jobio.say(f"hint: {pkg} on the AVD is signed with another key: add install=replace to uninstall it for "
+                          f"this session and test once more")
         verdict = "pass" if rc == 0 else ("aborted" if rc in (124, 255) else "fail")
     except KeyboardInterrupt:
         verdict, rc = "aborted", 130
@@ -317,7 +424,7 @@ def do_gradle(proj_name, args, serial=None, kind="gradle"):
         text = jobio.job_log(log_from)                     # after an SDK install: the second build's output only
         shown, errs = build_errors(text)
         if errs:
-            (settings.OUT / jobio.JOB_ID / "errors.txt").write_text("\n".join(errs) + "\n")
+            jobio.out_write("errors.txt", "\n".join(errs) + "\n")
             jobio.say(f"errors ({len(errs)} lines, all in _out/{jobio.JOB_ID}/errors.txt):")
             jobio.say("\n".join(shown))
         lacks = [p for p in sdk.sdk_missing(text) if sdk.sdk_pkg_state(p) != "ok"]
@@ -344,12 +451,30 @@ def do_gradle(proj_name, args, serial=None, kind="gradle"):
                 jobio.say(f"missing: jdk {v}, {'written down' if new else 'already written down'} for {settings.HOST}'s user in "
                     f"{avds.REQUESTS} (server/install.sh setup installs it after a y)")
     arts = collect(proj, t0)
-    tests, fails, failed = test_summary(proj, t0)
-    if settings.PEER in locks.building_peers() and any(str(a).startswith(f"_out/{jobio.JOB_ID}/_tmp/") for a in arts):
+    # L-16: the tests of test tasks Gradle did not run now are counted apart (-q hides the task lines)
+    old_n, old_f, old_tasks, old_files = not_run_tests(proj, jobio.job_log(log_from))
+    tests, fails, failed = test_summary(proj, t0, skip=old_files)
+    if settings.PEER in locks.building_peers() and any(a.startswith(f"_out/{jobio.JOB_ID}/_tmp/") for a, _, _ in arts):
         jobio.say("note: another job of yours is building; the box's /tmp is shared, so _tmp/ results may hold its files")
-    for a in arts:
-        jobio.say(f"artifact: {a}")
-    if tests:
-        jobio.say(f"tests: {tests} run, {fails} failed" + (": " + ", ".join(failed) if failed else ""))
-    jobio.job_end(verdict, f"exit={rc} {time.time() - t0:.0f}s" + (f" tests={tests} failed={fails}" if tests else ""))
+    for a, hexd, size in arts:
+        jobio.say(f"artifact: {a} ({jobio.mb(size)}) sha256={hexd}")
+    hexes = [hexd for _, hexd, _ in arts]
+    if kind == "test":
+        earlier, more = earlier_apks(proj, t0)
+        for where, hexd, size in earlier:
+            jobio.say(f"apk from an earlier job (not rebuilt now): {where} ({jobio.mb(size)}) sha256={hexd}")
+        if more:
+            jobio.say(f"apk from an earlier job (not rebuilt now): {more} more not listed")
+        hexes += [hexd for _, hexd, _ in earlier]
+    if tests or old_tasks:
+        jobio.say(f"tests: {tests} run, {fails} failed" + (": " + ", ".join(failed) if failed else "")
+                  + (f"; {old_n} more in {old_tasks} test task{'s' if old_tasks != 1 else ''} Gradle did not run now "
+                     f"(up to date or from the build cache; "
+                     + (f"{old_f} of them failed when they last ran)" if old_f else "they passed when they last ran)")
+                     if old_tasks else ""))
+    if jobio.HASHED["files"]:
+        jobio.say(jobio.hashes_line())
+    jobio.job_end(verdict, f"exit={rc} {time.time() - t0:.0f}s"
+                  + (f" tests={tests} failed={fails}" if tests or old_tasks else "")
+                  + (f" uptodate={old_n}" if old_tasks else "") + jobio.sha_field(hexes))
     return rc

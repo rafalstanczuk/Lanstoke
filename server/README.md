@@ -96,7 +96,7 @@ All on the SERVER, under `~/lna/logs/` (`LNA_HOME/logs`):
 
 | file | what is in it |
 |---|---|
-| `errors.log` | **every refusal, failure and crash**, one entry each: time, who wrote it (`lna-job`, `lna-server`, `lna-ssh-gate`), the kind (`REFUSE`, `FAIL`, `ERROR`, `CANCEL`, `DENY`, `DOWN`, `JOB`, `SYNC`), the CLIENT, the job's words, the message; under it, indented, a failed job's last 40 lines or a crash's full traceback. Past 5 MB it moves to `errors.log.1` |
+| `errors.log` | **every refusal, failure and crash**, one entry each: time, who wrote it (`lna-job`, `lna-server`, `lna-ssh-gate`), the kind (`REFUSE`, `FAIL`, `ERROR`, `CANCEL`, `DENY`, `DOWN`, `JOB`, `SYNC`, `AVD`: an emulator lna started that ended with no stop from lna, with its exit code and last errors), the CLIENT, the job's words, the message; under it, indented, a failed job's last 40 lines or a crash's full traceback. Past 5 MB it moves to `errors.log.1` |
 | `server.log` | every request: who, which job, its exit code and last line; why the server stopped |
 | `server.out` | the server process's own output (a crash at start) |
 | `../events/<stream-id>.log` | a command's whole answer as it went out (`lna-server.py` makes the file its stdout; `.json` beside it: who, the words, pid, exit code); kept 3 days |
@@ -172,7 +172,7 @@ sequenceDiagram
 | `events <stream-id> [from=<byte>]` | the rest of a command's answer, from a byte on, until the command ends; then `END <stream-id> exit=<n>`. Served by `lna-server.py` itself, from `~/lna/events/`, for the asking CLIENT's own streams; `lna-client.sh` sends it after a dropped connection | none |
 | `projects` / `jobs` / `log <job-id> [n]` / `cancel <job-id>` | your pushed projects and when each push ended (`lna-ssh-gate` dates it in `~/lna/pushed/<client>/`) / recent jobs / a job's log / stop a job of yours: its Gradle command is stopped at once, even a quiet one, before its Gradle slot is free | none |
 | `gradle <project> <tasks/flags...>` | Gradle in your box, on the copy you pushed; only listed flags; `LNA_GRADLE_MAX_MIN` (45) min cap. Without `--max-workers`, the job gets the CPUs the load leaves free when it starts (1..`LNA_GRADLE_WORKERS`). `env=<NAME>=<value>` (up to 16) sets an environment variable for the build and its JVM tests; never a name the box sets (`HOME`, `PATH`, `TMPDIR`, `LANG`, …) or one starting `LD_`, `GRADLE_`, `ANDROID_`, `ADB_`, `JAVA_`, `JDK_`, `LNA_`, nor the JVM option variables | the project + a Gradle slot |
-| `test <project> <avd> [tasks/flags...]` | starts or reuses the AVD, then Gradle (default `connectedDebugAndroidTest`) | the project + a Gradle slot + the AVD |
+| `test <project> <avd> [install=replace] [tasks/flags...]` | starts or reuses the AVD, then Gradle (default `connectedDebugAndroidTest`); `install=replace`: an app on the AVD signed with another key is uninstalled for the session and the test run once more (at most twice) | the project + a Gradle slot + the AVD |
 | `avd list` / `avd start <avd> [gpu=swiftshader_indirect\|swiftshader]` / `avd stop <avd>` | the emulator's version and each AVD's system image and revision, its `device=`, `ram=`, `data=`, `cores=`, `keyboard=`, its disk use and the memory it needs to run (its RAM + 1 GB, at least `LNA_EMU_MIN_MB`; `avd start` waits for that much) / boot headless and cold with `-read-only -no-snapshot-load -no-snapshot-save` (the AVD's disk images and snapshots stay unchanged; the emulator still rewrites `initrd`, its `.ini` and launch files, the modem simulator's state and `pstore` in the AVD folder, as every boot does), software GPU `swiftshader_indirect` unless asked (a running AVD asked for another mode is refused) / stop | the AVD |
 | `avd wipe <avd>` | resets a stopped AVD's data for good, like Device Manager's Wipe Data: removes its `snapshots/` and boots it once with `-read-only -wipe-data -no-snapshot-load -no-snapshot-save` (the emulator resets the data, cache and encryption key images), checks that it boots and accepts this SERVER's adb key, stops it. Only an AVD listed in `LNA_WIPE_AVDS` (none by default); refused while any emulator runs it (lna's, Android Studio's or a terminal's, found in `/proc` even with `LNA_HOLD=off`) or it is in local use. Logged in `logs/avd-changes.log` | the AVD |
 | `avd uninstall <avd> <package>` | removes an app from a stopped AVD's stored data for good: boots it once writable and cold (no `-read-only`, `-no-snapshot-load -no-snapshot-save`), checks the package is installed, `adb uninstall`, a guest `sync`, stops it, then removes its `snapshots/` (a quickboot snapshot would bring the app back). Only an AVD listed in `LNA_UNINSTALL_AVDS` (none by default), with the same refusals as `avd wipe`; while it boots no other job drives it. Logged in `logs/avd-changes.log`. (`device <avd> uninstall <pkg>` is the one for the running session: the app is back after `avd stop`.) | the AVD |
@@ -180,7 +180,7 @@ sequenceDiagram
 | `avd create <name> <system-image> [device=<profile>] [ram=MB] [heap=MB] [data=MB] [cores=N] [sdcard=MB] [keyboard=yes\|no]` | a new AVD for a CLIENT's tests, made with the SDK's own tools: `android sdk install <image>` when the image has no `system.img` yet (1-2 GB), then `avdmanager create avd -p <AVD folder>/<name>.avd`, then the settings in its `config.ini` (`hw.ramSize`, `vm.heapSize`, `disk.dataPartition.size`, `hw.cpu.ncore`, `sdcard.size`, `hw.keyboard`). Refused: a name that exists; an image for another CPU; **an AVD with the same image, device and settings as one this host has (reuse it)**; more than `LNA_AVD_CREATE_MAX` AVDs made by CLIENTs; a disk that would keep less than `LNA_AVD_MIN_FREE_GB` free (the AVD may take its data size + 2 GB, a missing image 8 GB more). On by default; with `LNA_AVD_CREATE=off` the order is written to `~/lna/setup-requests.txt` instead, `install.sh check` lists it and `install.sh setup` makes it after a `y`. A CLIENT's AVD may be wiped and changed (`avd wipe`, `avd uninstall`). Logged in `logs/avd-changes.log` | the SDK lock |
 | `avd delete <name>` | deletes an AVD made by `avd create`, only by the CLIENT it was made for, stopped and run by no one; never another AVD | the AVD |
 | `device <avd> install <ws.apk> [queryable]` / `uninstall` `clear` `stop-app` `launch <pkg>` / `screenshot` `ui-dump` `tap` `swipe` `text` `key` | install from your workspace, manage and drive the app | none |
-| `device <avd> instrument <pkg>/<runner> [k=v ...]` | `am instrument -w -r` with `-e k v`, counts tests, `RESULT … fail` on a failure | none |
+| `device <avd> instrument <pkg>/<runner> [k=v ...]` | `am instrument -w -r` with `-e k v`, counts tests, `RESULT … fail` on a failure (`adb_exit=` is adb's exit code: 0 also when tests fail) | none |
 | `device <avd> orchestrate <pkg>/<runner> [k=v ...]` | the same through the AndroidX Test Orchestrator (each test in its own process): lna-job reads `pm path androidx.test.services` itself and runs test-services' shell executor with `-e targetInstrumentation <pkg>/<runner>`; refused unless both Orchestrator APKs are installed (`install <ws.apk> queryable` adds `--force-queryable` on API 30+) | none |
 | `device <avd> shell <cmd> [words]` | guest shell, `cmd` from a fixed list (am, cmd, dumpsys, locksettings, settings, ...), plain words | none |
 | `device <avd> logcat [n] [main\|system\|crash\|events\|all] [Tag:P ...]` / `logcat-clear` / `logcat-size <N>K\|<N>M` | device log, filtered, saved to `_out/<id>/logcat.txt` / cleared / its buffer size (`logcat -G`, 64K..256M) | none |
@@ -201,7 +201,15 @@ kill or a crash leaves it. The server logs why it stops (`stop requested by lna-
 `stopping on SIGTERM`); a log that just ends means SIGKILL or an out-of-memory kill (look in the journal).
 `lna-server.sh start` runs it in its own session, so a closed terminal does not stop it.
 Quick `device` actions and `sdk install` keep no job record: their `RESULT device <action> pass|fail`
-and `RESULT sdk install <package> pass|fail` lines count the same way. Run here, `lna-job` exits 1 on a failure.
+and `RESULT sdk install <package> pass|fail` lines count the same way. Which build (I-1): `artifact:`
+lines carry each package's SHA-256 (also in `_out/<id>/SHA256SUMS`); a `test` job names the APKs under
+`outputs/apk` it did not rebuild; `instrument`/`orchestrate` hash the target app's and the test package's
+installed `base.apk` in the guest (`sha256sum`, else read with `exec-out cat` and hashed on the SERVER)
+before the run; `device install` puts the installed file's SHA-256 in its `RESULT`. Job RESULTs carry
+`sha256=` with 12-hex prefixes (at most 4, then `+N`); `hashes: …` says what hashing cost. A Gradle job's `tests=N failed=M`
+counts the `TEST-*.xml` it wrote; `uptodate=K` the tests of the test tasks its log names `UP-TO-DATE` or `FROM-CACHE`
+(their `test-results/<task>/` folder, matched to a build folder by the task's project path, never made into a path).
+Run here, `lna-job` exits 1 on a failure.
 `sdk install` passes only when the package is complete in the SDK afterwards (its `package.xml`, or
 `source.properties` in older packages): the `android` tool exits 0 for a package it cannot find, and an
 install that broke off leaves a folder holding only `.installer`. `status` names such unfinished
@@ -226,7 +234,8 @@ server neither lists that AVD nor can be reached from its guest (`10.0.2.2:5037`
 adb calls use that socket only once `lna-emud` has made the folder read-only, so an adb client never
 starts a server of its own there, outside. `avd stop` sends `kill` on the console from inside. A `test`
 job's box reaches its AVD alone: for the job's length lna-job bridges the box's `127.0.0.1:5037` to that
-AVD's adb server; a `gradle` job's box finds no adb server. Boxes and AVDs started before a change of
+AVD's adb server; a `gradle` job's box finds no adb server (a warm Gradle daemon's device-tracking request is
+held, unanswered, until the next `test` job, so it does not reconnect in a loop and fill the build's output). Boxes and AVDs started before a change of
 `LNA_NETWORK` keep their network until they stop: `status` shows each one's, and a `test` that would need
 both sides on one network is refused, naming `avd stop`. `LNA_NETWORK=shared` gives the old way (a build or
 an app reaches this host's adb server, every device on it, and its LAN). `status` probes whether this host
@@ -339,4 +348,4 @@ the next request; `LNA_HOME`, `LNA_BIND`, `LNA_PORT`, `LNA_ALLOW` and `ANDROID_H
 temporary home; `bash server/tests/pipe-test.sh` starts the real `lna-server.py` on a free port and
 checks the request path (a CLIENT that goes away or stops reading, a resumed answer, a restart of the
 server mid-job, the gate on a dead link); `bash lib/tests/install-test.sh` tests `install.sh`. Neither proves real adb or
-emulator behaviour: `.claude/knowledge.md` records what has run for real between two machines.
+emulator behaviour: a pull request says what has run for real between two machines.

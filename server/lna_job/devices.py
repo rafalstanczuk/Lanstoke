@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
 """Device actions on a running AVD (install, screenshot, instrument, logcat, ...)."""
+import hashlib
 import os
 import re
+import shutil
 import signal
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from . import settings, emu, jobio
 
@@ -21,17 +24,17 @@ def device_logs_start(serial):
 
 def device_logs_save(serial):
     """Save the device's logcat and crash buffer since device_logs_start into _out/<id>/; print the crashes."""
-    dest = settings.OUT / jobio.JOB_ID
+    crash = ""
     for name, extra in (("logcat.txt", []), ("crash.txt", ["-b", "crash"])):
         try:
             r = jobio.run(emu.adb_argv(serial, "logcat", *extra, "-d", "-v", "threadtime"), timeout=120)
-            (dest / name).write_text(r.stdout)
+            jobio.out_write(name, r.stdout)
+            crash = r.stdout if name == "crash.txt" else crash        # never read back from _out (S-4)
         except subprocess.TimeoutExpired:
             jobio.say(f"device logs: {name} timed out")
         except jobio.Refuse as e:               # the AVD stopped during the job: its verdict stands, no logs
             jobio.say(f"device logs: none ({e})")
             return
-    crash = (dest / "crash.txt").read_text() if (dest / "crash.txt").exists() else ""
     lines = [l for l in crash.splitlines() if l.strip() and not l.startswith("---------")]
     if lines:
         jobio.say(f"device crashes ({len(lines)} lines, all in _out/{jobio.JOB_ID}/crash.txt):")
@@ -43,7 +46,7 @@ def device_logs_save(serial):
 PKG = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 COMP = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+/[A-Za-z0-9_.$]+$")
 INT = re.compile(r"^[0-9]{1,5}$")
-DEVICE_HELP = ("device actions: install <workspace.apk> [queryable] | orchestrate <test-pkg>/<runner> [key=value ...] | uninstall|clear|stop-app <pkg> | launch <pkg>[/<activity>] | "
+DEVICE_HELP = ("device actions: install <workspace.apk> [queryable] [replace] | orchestrate <test-pkg>/<runner> [key=value ...] | uninstall|clear|stop-app <pkg> | launch <pkg>[/<activity>] | "
                "screenshot | ui-dump | logcat [lines] | tap x y | swipe x1 y1 x2 y2 [ms] | text <word> | key <KEYCODE_X> | "
                "instrument <test-pkg>/<runner> [key=value ...] | shell <cmd> [words ...] | finger <1-10> | reboot | "
                "pull <device-path> | logcat [lines] [buffer] [Tag:P ...] | logcat-clear | logcat-size <N>K|<N>M | "
@@ -97,6 +100,97 @@ def pkg_path(serial, pkg):
     return None
 
 
+INSTRUMENTATION = re.compile(r"^instrumentation:([A-Za-z0-9_.]+)/\S+ \(target=([A-Za-z0-9_.]+)\)")
+SHA_LINE = re.compile(r"^([0-9a-f]{64})\s+(\S+)$")
+
+
+def host_sha256(serial, path, limit_s=120):
+    """sha256 of a file on the device, read with exec-out cat and hashed here: (hex, size), or (None, 0)."""
+    p = subprocess.Popen(emu.adb_argv(serial, "exec-out", "cat", path), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=settings.env_base, start_new_session=True)
+    timer = threading.Timer(limit_s, lambda: os.killpg(p.pid, signal.SIGKILL))
+    timer.start()
+    h, n = hashlib.sha256(), 0
+    try:
+        while chunk := p.stdout.read(1 << 20):
+            h.update(chunk)
+            n += len(chunk)
+        rc = p.wait()
+    finally:
+        timer.cancel()
+    return (h.hexdigest(), n) if rc == 0 and n else (None, 0)
+
+
+def installed_builds(serial, comp):
+    """The APKs an instrumentation runs, read before it runs: its target app's and its own test package's
+    installed base.apk, hashed in the guest (sha256sum), else here. [(pkg, sha256 or None, size, note)]"""
+    test_pkg = comp.split("/")[0]
+    rc, out = adb(serial, "shell", "pm", "list", "instrumentation", timeout=30)
+    target = next((m.group(2) for m in map(INSTRUMENTATION.match, out.splitlines() if rc == 0 else [])
+                   if m and m.group(1) == test_pkg and PKG.match(m.group(2))), None)
+    pkgs = list(dict.fromkeys(p for p in (target, test_pkg) if p))
+    paths = {pkg: pkg_path(serial, pkg) for pkg in pkgs}
+    have = [p for p in paths.values() if p]
+    got = {}
+    if have:
+        t0 = time.monotonic()
+        rc, out = adb(serial, "shell", "sha256sum", *have, timeout=120)
+        _, sizes = adb(serial, "shell", "stat", "-c", "%s", *have, timeout=30)
+        sizes = [int(x) for x in sizes.split() if x.isdigit()]
+        for line in out.splitlines():
+            m = SHA_LINE.match(line.strip())
+            if m and m.group(2) in have:
+                got[m.group(2)] = (m.group(1), sizes[have.index(m.group(2))] if len(sizes) == len(have) else 0)
+        jobio.hashed(sum(n for _, n in got.values()), time.monotonic() - t0, files=len(got))
+    found = []
+    for pkg in pkgs:
+        path = paths[pkg]
+        if not path:
+            found.append((pkg, None, 0, "not installed"))
+            continue
+        if path not in got:                                  # no sha256sum in this guest: hashed here
+            t0 = time.monotonic()
+            hexd, n = host_sha256(serial, path)
+            if hexd:
+                jobio.hashed(n, time.monotonic() - t0)
+                got[path] = (hexd, n)
+        hexd, n = got.get(path, (None, 0))
+        found.append((pkg, hexd, n, "" if hexd else "could not be read"))
+    return found
+
+
+# an app installed over one signed with another key (L-18); Android words it two ways
+INCOMPATIBLE = re.compile(r"INSTALL_FAILED_UPDATE_INCOMPATIBLE: (?:Existing package|Package) ([A-Za-z][A-Za-z0-9_.]*) "
+                          r"signatures do not match")
+
+
+def incompatible_pkg(text):
+    """The package an install found signed with another key, or None."""
+    m = INCOMPATIBLE.search(text)
+    return m.group(1) if m and PKG.match(m.group(1)) else None
+
+
+def not_installed(serial, pkg):
+    """True only when the AVD answers and does not list the package (an AVD that does not answer is no 'not
+    installed')."""
+    rc, out = adb(serial, "shell", "pm", "list", "packages", pkg, timeout=30)
+    return rc == 0 and f"package:{pkg}" not in [l.strip() for l in out.splitlines()]
+
+
+def replace_uninstall(serial, pkg, avd):
+    """replace (L-18): uninstall the app signed with another key for this session. Returns (gone, note). The app may be
+    gone already: on the SERVER, after a failed test run, adb answered DELETE_FAILED_INTERNAL_ERROR (its answer for a
+    package that is not there), and the next run installed. pm decides: gone is no failure."""
+    rc, out = adb(serial, "uninstall", pkg)
+    head = f"replace: {pkg} on {avd} was signed with another key"
+    if rc == 0:
+        return True, (f"{head}; uninstalled it for this session (the AVD boots -read-only: an app stored in it is "
+                      f"back after avd stop): {out or 'ok'}")
+    if not_installed(serial, pkg):
+        return True, f"{head} and is no longer installed: nothing to uninstall"
+    return False, f"{head}; uninstalling it failed: {out or f'exit {rc}'}"
+
+
 def wait_booted(serial, limit_s=600):
     t0 = time.time()
     while time.time() - t0 < limit_s:
@@ -129,7 +223,7 @@ def stream_job(argv, limit_s, save_as):
     finally:
         timer.cancel()
     text = b"".join(chunks).decode(errors="replace")
-    (settings.OUT / jobio.JOB_ID / save_as).write_text(text)
+    jobio.out_write(save_as, text)
     return (124 if rc == -signal.SIGKILL else rc), text
 
 
@@ -158,20 +252,41 @@ def instrument_summary(text):
 def device(avd, action, args):
     serial = emu.my_emu(avd)
     if action == "install":
-        if not 1 <= len(args) <= 2 or args[1:] not in ([], ["queryable"]):
-            raise jobio.Refuse("usage: device <avd> install <workspace-path.apk> [queryable]")
+        words = args[1:]
+        if not args or len(set(words)) != len(words) or any(w not in ("queryable", "replace") for w in words):
+            raise jobio.Refuse("usage: device <avd> install <workspace-path.apk> [queryable] [replace]")
         apk = jobio.ws_file(args[0])
         if apk.suffix != ".apk":
             raise jobio.Refuse("not an .apk")
         # queryable: visible to every app (the Orchestrator's two APKs need it from API 30)
-        opts = ["--force-queryable"] if args[1:] and api_level(serial) >= 30 else []
+        opts = ["--force-queryable"] if "queryable" in words and api_level(serial) >= 30 else []
+        hexd, _ = jobio.sha256_file(apk)
         rc, out = adb(serial, "install", *opts, "-r", "-t", "-g", str(apk), timeout=300)
+        # replace (L-18): the same package signed with another key goes for this session, then one more install
+        if rc != 0 and "replace" in words and (pkg := incompatible_pkg(out)):
+            jobio.say(out)
+            gone, note = replace_uninstall(serial, pkg, avd)
+            jobio.say(note)
+            if gone:
+                rc, out = adb(serial, "install", *opts, "-r", "-t", "-g", str(apk), timeout=300)
+            else:
+                out = "not installed again"
+        jobio.say(out or "ok")
+        if rc != 0 and "replace" not in words and (pkg := incompatible_pkg(out)):
+            jobio.say(f"hint: {pkg} on {avd} is signed with another key: add replace to uninstall it for this session "
+                      f"and install once more")
+        jobio.say(jobio.hashes_line())
+        jobio.say(f"RESULT device install {'pass' if rc == 0 else 'fail'} exit={rc} sha256={hexd}")
+        return 0 if rc == 0 else 1
     elif action in ("uninstall", "clear", "stop-app"):
         if len(args) != 1 or not PKG.match(args[0]):
             raise jobio.Refuse(f"usage: device <avd> {action} <package>")
         cmd = {"uninstall": ["uninstall", args[0]], "clear": ["shell", "pm", "clear", args[0]],
                "stop-app": ["shell", "am", "force-stop", args[0]]}[action]
         rc, out = adb(serial, *cmd)
+        if action == "uninstall" and rc != 0 and not_installed(serial, args[0]):
+            jobio.say(out)                                    # what adb said (L-18): nothing was there to remove
+            rc, out = 0, f"{args[0]} is not installed on {avd}: nothing to remove"
     elif action == "launch":
         if len(args) != 1 or not (PKG.match(args[0]) or COMP.match(args[0])):
             raise jobio.Refuse("usage: device <avd> launch <package> | <package>/<activity>")
@@ -181,16 +296,15 @@ def device(avd, action, args):
             rc, out = adb(serial, "shell", "monkey", "-p", args[0], "-c", "android.intent.category.LAUNCHER", "1")
     elif action in ("screenshot", "ui-dump", "logcat"):
         jid = jobio.job_start(action, ["device", avd, action, *args])
-        dest = settings.OUT / jid
         if action == "screenshot":
             r = subprocess.run(emu.adb_argv(serial, "exec-out", "screencap", "-p"), capture_output=True,
                                timeout=60, env=settings.env_base)
-            (dest / "screen.png").write_bytes(r.stdout)
+            jobio.out_write("screen.png", r.stdout)
             rc, out = r.returncode, f"saved _out/{jid}/screen.png ({len(r.stdout)} bytes)"
         elif action == "ui-dump":
             adb(serial, "shell", "uiautomator", "dump", "/sdcard/lna-ui.xml")
             rc, xml = adb(serial, "exec-out", "cat", "/sdcard/lna-ui.xml")
-            (dest / "ui.xml").write_text(xml)
+            jobio.out_write("ui.xml", xml)
             out = f"saved _out/{jid}/ui.xml ({len(xml)} chars)"
         else:
             rest = list(args)
@@ -199,7 +313,7 @@ def device(avd, action, args):
             if not all(LOG_FILTER.match(f) for f in rest):
                 raise jobio.Refuse("usage: device <avd> logcat [lines] [main|system|crash|events|all] [Tag:V|D|I|W|E|F|S ...]")
             rc, log = adb(serial, "logcat", *buf, "-d", "-v", "threadtime", "-t", n, *rest, timeout=120)
-            (dest / "logcat.txt").write_text(log)
+            jobio.out_write("logcat.txt", log)
             out = f"saved _out/{jid}/logcat.txt; last lines:\n" + "\n".join(log.splitlines()[-40:])
         jobio.say(out)
         jobio.job_end("pass" if rc == 0 else "fail", f"exit={rc}")
@@ -227,6 +341,11 @@ def device(avd, action, args):
         jid = jobio.job_start(action, ["device", avd, action, *args])
         jobio.say(f"ACK {jid} {'am instrument' if action == 'instrument' else 'orchestrated am instrument'} "
             f"{' '.join(args)} on {serial}")
+        if anr := emu.close_anr(serial):                  # one that came up after the boot (L-15)
+            jobio.say(anr)
+        builds = installed_builds(serial, args[0])
+        jobio.say(f"tested builds, installed on {avd}: " + "; ".join(
+            f"{pkg} " + (f"({jobio.mb(n)}) sha256={hexd}" if hexd else note) for pkg, hexd, n, note in builds))
         device_logs_start(serial)
         rc, text = stream_job(emu.adb_argv(serial, "shell", *argv),
                               int(settings.CONF["LNA_GRADLE_MAX_MIN"]) * 60, f"{action}.txt")
@@ -236,7 +355,11 @@ def device(avd, action, args):
         if failed:
             jobio.say(f"tests: {n} run, {failed} failed: " + ", ".join(names))
         verdict = "pass" if rc == 0 and finished and not failed else ("aborted" if rc == 124 else "fail")
-        jobio.job_end(verdict, f"exit={rc} tests={n} failed={failed} skipped={skipped}")
+        if jobio.HASHED["files"]:
+            jobio.say(jobio.hashes_line())
+        # adb's own exit code, not the tests': am instrument ends 0 when tests fail too (L-20)
+        jobio.job_end(verdict, f"adb_exit={rc} tests={n} failed={failed} skipped={skipped}"
+                      + jobio.sha_field([hexd for _, hexd, _, _ in builds if hexd]))
         return 0 if verdict == "pass" else 1
     elif action == "shell":
         if not args or args[0] not in SHELL_CMDS or not all(SHELL_WORD.match(a) for a in args):
@@ -271,8 +394,18 @@ def device(avd, action, args):
         emu.emu_touch(avd)
     elif action == "pull" and len(args) == 1 and DEV_PATH.match(args[0]) and ".." not in args[0].split("/"):
         jid = jobio.job_start("pull", ["device", avd, action, *args])
-        (settings.OUT / jid / "pulled").mkdir()
-        rc, out = adb(serial, "pull", args[0], str(settings.OUT / jid / "pulled") + "/", timeout=600)
+        # adb writes into a folder of lna's, out of the box's reach; each file then goes to _out/<id>/pulled/
+        # following no link there (S-4)
+        os.close(jobio.walk_dirs(jobio.out_fd(), ["pulled"]))
+        tmp = settings.LNA / "tmp" / jid
+        tmp.mkdir(mode=0o700, parents=True)
+        try:
+            rc, out = adb(serial, "pull", args[0], str(tmp) + "/", timeout=600)
+            for root, _, files in os.walk(tmp):                     # never follows a link
+                for f in files:
+                    jobio.out_move(Path(root) / f, Path("pulled") / Path(root).relative_to(tmp) / f)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
         jobio.say(out)
         jobio.job_end("pass" if rc == 0 else "fail", f"exit={rc} -> _out/{jid}/pulled/")
         return 0 if rc == 0 else 1

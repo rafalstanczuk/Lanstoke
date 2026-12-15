@@ -70,14 +70,15 @@ What a CLIENT's Claude session can do on the SERVER, through `lna-client.sh`:
 | code | send a project; only changes travel (rsync), the SERVER keeps its build dirs | `push <dir> [name]` |
 | Gradle | any task, with the flags the SERVER allows; a warm daemon per CLIENT; errors summarised | `build <dir> <tasks>` (push + build + pull) |
 | unit tests, lint | `testDebugUnitTest --tests …`, `lintDebug` … ; reports come back | `build <dir> <tasks>` |
-| instrumented tests | starts or reuses an AVD, runs `connectedDebugAndroidTest`, pulls reports, logcat and crashes | `itest <dir> <avd> [tasks]` |
-| build here, test there | upload APKs built on the CLIENT, install them, `am instrument` with arguments, or through the AndroidX Test Orchestrator | `install <avd> [queryable] <apk>…`, `device <avd> instrument / orchestrate …` |
+| instrumented tests | starts or reuses an AVD, runs `connectedDebugAndroidTest`, pulls reports, logcat and crashes | `itest <dir> <avd> [install=replace] [tasks]` |
+| build here, test there | upload APKs built on the CLIENT, install them, `am instrument` with arguments, or through the AndroidX Test Orchestrator | `install <avd> [queryable] [replace] <apk>…`, `device <avd> instrument / orchestrate …` |
 | emulators | list (emulator version, each AVD's system image), boot headless, cold and `-read-only` (the AVD's disk images and snapshots stay unchanged; the emulator still rewrites its launch files there, as every boot does) with a software GPU mode, stop; at most `LNA_MAX_EMUS` at once; wipe the data of an AVD, or remove an app from it for good, where the SERVER's user allows it | `avd list / start [gpu=…] / stop / log / wipe / uninstall` |
 | custom AVDs | each AVD's image, device, RAM, data size, disk use and the memory it needs to run, so a session reuses one that fits; when none does, a new AVD from an image and device profile with its own RAM, data size, cores, keyboard (the image downloaded if missing), within the SERVER's disk limits, where its user allows it (else the order waits for them); delete one you made | `avd list / images / create / delete` |
 | driving the app | install, launch, clear, stop; tap, swipe, text, key; fingerprint touch; reboot | `device <avd> …` |
 | looking at the app | screenshot, UI hierarchy dump, logcat (filtered, buffer size), files from `/sdcard`; clear TestStorage outputs | `shot`, `device <avd> ui-dump / logcat / logcat-size / pull / clear-outputs` |
 | guest shell | a fixed list of commands (am, cmd, dumpsys, settings, locksettings …), plain words | `device <avd> shell …` |
 | SDK | list packages; install platforms, build-tools, NDK, CMake (system images only through `avd create`); a build that lacks a platform or build-tools package gets it installed and runs once more (`LNA_SDK_AUTO_INSTALL`) | `sdk list / install` |
+| which build | every APK a build sends back, every APK a test ran (read from the AVD before `instrument` runs, or the APKs a test job did not rebuild) and every file `install` put on the AVD is named with its SHA-256 in the answer; `_out/<id>/SHA256SUMS` lists a job's packages | `sha256=` in `artifact:` lines and `RESULT` |
 | bookkeeping | capacity (load, memory, builds and AVDs running and allowed, how many of each can start now), disk free for the SDK and AVDs, JDKs, AVDs, locks; past jobs, their logs; cancel one | `status`, `jobs`, `log`, `cancel` |
 | cleaning up | a CLIENT deletes its own pushed project (with its build dirs; refused while it builds), the results of its finished jobs, its uploads | `remove <project> / _out [<id>] / _in` |
 | updates | the CLIENT's clone, then the SERVER, fast-forward to what is pushed; the SERVER only where its user turned that on (`LNA_REMOTE_UPDATE=on`); the CLIENT skill does it once a session | `update` |
@@ -350,6 +351,7 @@ client/                       runs on each CLIENT
   tests/client-test.sh        lna-client.sh against a fake ssh
 lib/lna_setup.py              both installers
 lib/tests/install-test.sh     the installers in a fake home
+benchmarks/                   measured effects of a change (what a CLIENT's Claude session spends)
 keys/README.md                why keys/ stays on each machine (git ignores the rest of keys/)
 keys/peers/<name>.pub         CLIENT public keys (accepted only by a y on the SERVER), local
 keys/servers/<name>.pub       SERVER host keys, so a CLIENT can check what it connects to, local
@@ -369,8 +371,8 @@ bash lib/tests/install-test.sh         # both installers, with stub sudo/systemc
 ```
 
 None of them needs a network, a real SDK or root. They don't prove real adb or emulator
-behaviour; what has run for real between two machines is recorded in
-[.claude/knowledge.md](.claude/knowledge.md).
+behaviour: a pull request says what has run for real between two machines and what only against the fake
+SDK.
 
 On the SERVER, after `server/install.sh` and with no CLIENT using it, one more test drives `lna-job` against
 the real SDK, an AVD, the box and Gradle (a temp home, no SSH; it needs a network for Gradle):
@@ -383,6 +385,10 @@ Add `LNA_REAL_APP_APK`, `LNA_REAL_TEST_APK`, `LNA_REAL_RUNNER=<test-pkg>/<runner
 two Orchestrator APKs (`LNA_REAL_ORCH_APK`, `LNA_REAL_SERVICES_APK`, from the Gradle cache:
 `androidx.test/orchestrator`, `androidx.test.services/test-services`) to run `instrument` and
 `orchestrate` too. The script's header lists every setting.
+
+`benchmarks/` holds measurements of a change, e.g. what the APK hashes in every answer saved a CLIENT's
+Claude session ([apk-hashes-client-tokens.md](benchmarks/apk-hashes-client-tokens.md)); the harness is
+`server/tests/bench-client-tokens.sh`.
 
 ## Secrets
 
@@ -397,3 +403,8 @@ LocalNetworkAndroidAgents contributors ([NOTICE](NOTICE), [AUTHORS](AUTHORS)). A
 accepted under the same license (section 5 of the license); add your name to AUTHORS with your first
 one. Each source file carries an `SPDX-License-Identifier: Apache-2.0` line; `server/tools/hold` is
 covered by LICENSE as well.
+
+## Contact
+
+Rafał Stańczuk: <https://stanczuk.it>. Report a security issue privately through GitHub instead
+([SECURITY.md](SECURITY.md)).

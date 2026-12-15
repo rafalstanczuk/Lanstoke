@@ -237,6 +237,11 @@ if [[ $rc == 0 ]] && grep -qx "device fakeavd install _in/orchestrator-1.5.1.apk
    && grep -qx "device fakeavd install _in/test-services-1.5.0.apk queryable" "$T/bin/ssh.calls"
 then echo "PASS install queryable: each APK installed with queryable"
 else echo "FAIL install queryable (exit $rc): $out; $(cat "$T/bin/ssh.calls")"; fails=$((fails + 1)); fi
+: > "$T/bin/ssh.calls"
+out="$(cd "$T" && C install fakeavd replace queryable "$T/orchestrator-1.5.1.apk" 2>&1)"; rc=$?
+if [[ $rc == 0 ]] && grep -qx "fakeavd install _in/orchestrator-1.5.1.apk replace queryable" "$T/bin/ssh.calls"   # its last 5 words
+then echo "PASS install replace queryable: both words passed on (L-18)"
+else echo "FAIL install replace (exit $rc): $out; $(cat "$T/bin/ssh.calls")"; fails=$((fails + 1)); fi
 out="$(cd "$T" && C install fakeavd queryable 2>&1)"; rc=$?
 if [[ $rc == 2 ]]; then echo "PASS install queryable without an APK: usage, exit 2"
 else echo "FAIL install queryable without an APK (exit $rc): $out"; fails=$((fails + 1)); fi
@@ -250,6 +255,10 @@ out="$(cd "$T" && LNA_PROJECT=app-main C build "$T/wt" :app:assembleDebug 2>&1)"
 if [[ $rc == 0 ]] && grep -q "gradle app-main :app:assembleDebug$" "$T/bin/ssh.calls" && [[ "$out" == *"-> srv-lna:app-main"* ]]
 then echo "PASS build: LNA_PROJECT names the SERVER project"
 else echo "FAIL build LNA_PROJECT (exit $rc): $out; $(cat "$T/bin/ssh.calls")"; fails=$((fails + 1)); fi
+out="$(cd "$T" && C itest "$T/wt" fakeavd install=replace 2>&1)"; rc=$?
+if [[ $rc == 0 ]] && grep -q "test wt fakeavd install=replace$" "$T/bin/ssh.calls"
+then echo "PASS itest install=replace: the word reaches the SERVER's test job (L-18)"
+else echo "FAIL itest install=replace (exit $rc): $out; $(cat "$T/bin/ssh.calls")"; fails=$((fails + 1)); fi
 out="$(cd "$T" && LNA_PROJECT=a/b C build "$T/wt" :app:assembleDebug 2>&1)"; rc=$?
 if [[ $rc == 2 && "$out" == *"bad project name"* ]]; then echo "PASS build: a bad LNA_PROJECT is refused"
 else echo "FAIL build bad LNA_PROJECT (exit $rc): $out"; fails=$((fails + 1)); fi

@@ -49,33 +49,7 @@ def box_write(rel, text):
     """Write a file under the box's folder from outside the box. Code in the box may have put a symlink at
     any part of that path, and lna-job runs as the SERVER's user: no part of it is followed. A link or a file
     where a folder belongs is replaced by a folder, and the file itself replaced by a rename."""
-    parts = Path(rel).parts
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(settings.BOX, flags)
-    try:
-        for name in parts[:-1]:
-            try:
-                nfd = os.open(name, flags, dir_fd=fd)
-            except FileNotFoundError:
-                os.mkdir(name, 0o700, dir_fd=fd)
-                nfd = os.open(name, flags, dir_fd=fd)
-            except OSError:                   # ELOOP or ENOTDIR: a link or a file, not lna's folder
-                os.unlink(name, dir_fd=fd)
-                os.mkdir(name, 0o700, dir_fd=fd)
-                nfd = os.open(name, flags, dir_fd=fd)
-            os.close(fd)
-            fd = nfd
-        tmp = f".{parts[-1]}.lna-{os.getpid()}"
-        try:
-            os.unlink(tmp, dir_fd=fd)
-        except FileNotFoundError:
-            pass
-        f = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-        with os.fdopen(f, "w") as out:
-            out.write(text)
-        os.replace(tmp, parts[-1], src_dir_fd=fd, dst_dir_fd=fd)
-    finally:
-        os.close(fd)
+    jobio.write_under(settings.BOX, rel, text, dir_mode=0o700, mode=0o600)
 
 
 def bind_private(srv, path):
