@@ -24,6 +24,13 @@ still comes first (`hold who`).
 | L-11 | docs | The skill does not say which build folders come back in `_out/<id>/` | done f23a0be (also: `status` lists the NDK and CMake) |
 | L-12 | observation | The SERVER process stopped mid-session; its refusal reads as final while its exit code says "no connection" | message done 5e2b4f2 (`DOWN`, how it ended, the stop reason logged); the cause is still open |
 | L-13 | observation | An AVD whose `config.ini` names a skin that is gone (`skin.path` into an Android Studio install that moved) does not start: the emulator exits 1 with `unknown skin name '<name>'`, and `avd start` answers only "emulator exited (code 1); see …/emu-<avd>.log" | seen on the SERVER 2026-12-12 with an AVD made in Android Studio; a hand-made AVD with a missing skin path did the same on a CLIENT outside any namespace (not S-1/S-3). Proposed: name the cause in the refusal, or start such an AVD with `-skin <W>x<H>` from its `hw.lcd` size; the user chose the first (2026-12-12): done. An `avd start` whose emulator exits answers `avd <avd> did not start: the emulator exited (code N): <its ERROR and FATAL lines, bwrap's and lna-emud's, from this start only>`; for a missing skin also the path its `config.ini` names, the SDK's own `skins/<name>` when lna's SDK has it, and that only the SERVER's user can fix that AVD (Device Manager, or `skin.path`). Ran for real on a CLIENT (an AVD with a missing skin, both networks) and on the SERVER after `lna-client.sh update` 66dda36..f137667 (no restart): the AVD that had failed was refused naming its skin path in the SDK's `skins/`, which that SDK lacks; smoke 289. A failed start in a network of its own now removes its read-only folder |
+| L-14 | missing capability | An AVD whose emulator exits "A snapshot operation for '<avd>' is pending and timeout has expired" cannot start again, and a CLIENT has no command that recovers it | seen for real 2026-12-15; open |
+| L-15 | missing capability | A new AVD boots with a System UI "not responding" dialog for `com.google.android.googlesdksetup` over the app under test | seen for real 2026-12-15; open |
+| L-16 | bug | `RESULT … tests=` counts only the test tasks that ran in this job: an up-to-date task adds nothing, and a job whose test tasks were all up to date prints no count | seen for real 2026-12-14; open |
+| L-17 | docs | The skill does not say that a job's own APK installs straight from `_out/<job-id>/`; pulling it and uploading it again costs a round trip | found by reading 2026-12-15; open |
+| L-18 | feature | No install that replaces an app signed with another key; uninstalling a package that is not there is a failure | seen for real 2026-12-14 and 2026-12-15; open |
+| L-19 | observation | An instrumented run whose AVD stopped under it is told "it stopped", not why | seen once for real 2026-12-14; cause not established |
+| L-20 | docs | An instrumented RESULT reads `fail exit=0`: the exit code is adb's, not the tests' | seen for real 2026-12-15; open |
 | S-1 | observation | A build's own code can reach every device the SERVER's adb server sees, not only its AVD | confirmed for real on a CLIENT 2026-12-11: `adb devices` run by a project's gradlew inside the box listed the running AVD; the user chose 2026-12-12: isolate the box's network (below); built 2026-12-12 with S-3 (`LNA_NETWORK=own`, the default): real on a CLIENT and on the SERVER (66dda36): a build in the box sees no adb server, a test's build its own AVD alone |
 | G-1 | feature | Install-time sizing: `server/install.sh` measures CPUs and memory and proposes limits | implemented 537f2bb, 24d9e46, tested by the installer test only |
 | G-2 | feature | Per-job sizing from the current load and free memory (workers, Gradle heap) | implemented 607cc4a; ran for real on a CLIENT 2026-12-11 (local lna-job, real SDK/AVD/box/Gradle, no SSH; `server/tests/real-sdk.sh`): the workers line; not yet on the SERVER |
@@ -617,3 +624,173 @@ the user's:
    - The one candidate left is a device supervisor, the only process that talks to adb, on a Unix
      socket. It would narrow S-1 only if lna's adb server left 127.0.0.1:5037. The SERVER's owner's own
      tools share that adb server, so this waits for the user's decision on S-1.
+
+## L-14 to L-20: found by an app project's session, 2026-12-14 and 2026-12-15
+
+The SERVER ran commit 9698697 (`lna-job` md5 3d9f99c3c6af30e649ea24915ad5cdea). The quotes are from the
+session's own runs, with its AVD, project, package and job names replaced by `<avd>`, `<project>`,
+`<package>` and `<job-id>`.
+
+## L-14: an AVD stuck on "a snapshot operation is pending"
+
+`avd start <avd>`, twice, on an AVD that had run jobs the day before:
+
+```
+REFUSE avd <avd> did not start: the emulator exited (code 1): A snapshot operation for '<avd>' is
+pending and timeout has expired. Exiting...; log: …/logs/emu-<avd>.log
+```
+
+The emulator's log has `WARNING | Downloaded protobuf file is corrupt.` before that `FATAL` line.
+`avd start` already boots cold (`-no-snapshot-save -no-snapshot-load`, `server/lna_job/emu.py:338-340`)
+and the emulator still exits, so what is left is not a snapshot lna would load but an operation the
+emulator recorded as pending in the AVD's folder. `avd list` did not mark the AVD `wipe allowed`, so
+`avd wipe` was not open to the CLIENT, and no other command a CLIENT runs touches the AVD's folder.
+
+Blocks every job on that AVD. Workaround used: `avd create` of a second AVD of the same image and
+device, and a first boot of it; the broken AVD was left to the SERVER's user.
+
+Proposed:
+- (a) `avd start` recognises this exit and refuses with the next step by name, not only the
+  emulator's line.
+- (b) When no emulator runs that AVD (the holders check knows), `avd start` clears the stale
+  pending-operation state and retries once, writing it in `logs/avd-changes.log`.
+
+To confirm: which file holds the pending operation, and what left it (an emulator stopped in the
+middle of a snapshot operation is likely; the stop itself was not seen). Whether `avd wipe`, which
+removes `snapshots/` (`server/lna_job/avds.py:40-45`), would have cleared it: the pending state may
+not live there.
+
+## L-15: a new AVD's first boot shows a "not responding" dialog
+
+After `avd create <avd> system-images/android-35/google_apis/x86_64 device=pixel_4 ram=3072` and
+`avd start <avd>`, the focused window was:
+
+```
+mCurrentFocus=Window{… u0 Application Not Responding: com.google.android.googlesdksetup}
+```
+
+The dialog sits over the app under test, so a test that needs the screen fails or waits. The session
+cleared it with three device commands:
+
+```
+lna-client.sh device <avd> shell am force-stop com.google.android.googlesdksetup
+lna-client.sh device <avd> shell pm disable-user com.google.android.googlesdksetup
+lna-client.sh device <avd> key KEYCODE_BACK
+```
+
+The answer was `Package com.google.android.googlesdksetup new state: disabled-user`, and then the
+launcher had focus. The AVD boots `-read-only`, so this lasts one session and is needed again at every
+start. Nothing in lna handles it.
+
+Proposed:
+- (a) In a boot that writes the AVD's data (as `avd uninstall` does), disable the package for good,
+  and say so in the report and in `logs/avd-changes.log`. Do it when `avd create` makes the AVD, or as
+  a job of its own.
+- (b) `avd start` checks the focused window once the boot settles, and names an "Application Not
+  Responding" window in its answer, so a CLIENT does not get a screen with a dialog on it unwarned.
+
+To confirm: whether other `google_apis` images ship the same package.
+
+## L-16: `tests=` counts only the test tasks that ran
+
+`test_summary` adds up the `TEST-*.xml` files written since the job started
+(`server/lna_job/gradle.py:134-150`). A test task that Gradle finds up to date writes no new file, so
+its tests are not counted. Three gate runs of one project in one evening, in this order:
+
+```
+RESULT 20261214-205453-gradle-1871564 pass exit=0 2077s tests=6707 failed=0
+RESULT 20261214-213611-gradle-356593 pass exit=0 1659s tests=5555 failed=0
+RESULT 20261214-221252-gradle-3129699 pass exit=0 2202s tests=6772 failed=0
+```
+
+The middle one looked like 1,200 tests lost. In fact the test tasks of modules that had not changed
+were up to date. The only way to get the whole count was `--rerun-tasks`, a full run of 32 min:
+`RESULT 20261215-030719-gradle-1142724 pass exit=0 1943s tests=6775 failed=0`. `tests=` is printed only when it is not
+zero (`gradle.py:354`), so a job whose test tasks were all up to date has no count at all, the same as
+a job with no tests.
+
+Proposed: report the up-to-date test tasks as a number of their own, e.g.
+`tests=5555 (+1220 in up-to-date tasks, not run)`, or at least `tests=0 (all up to date)`. Those tasks'
+XML files are still in their build folders, but a folder can also hold files of tests since removed,
+so counting them needs the task list of this job (a `--console=plain` task line per task, or an init
+script that records the test tasks).
+
+To confirm: how the job learns its test tasks without a second Gradle call.
+
+## L-17: a job's own APK installs from `_out/` without a round trip
+
+A docs gap, found by reading. `device <avd> install` takes any workspace path, `_out/<job-id>/…`
+included (`server/lna_job/devices.py:162-168`, `jobio.ws_file`), but the skill's example names only a
+project build folder (`client/skills/lna-android-remote/SKILL.md:147`). Its cost showed in one
+session: the direct form was refused by a check of the CLIENT project's own (not lna's), and the
+session pulled `_out/<job-id>` to the CLIENT and ran the one-step `install <avd> <app>.apk <test>.apk`,
+which uploads them to `_in/` again. That is about 15 MB down and up for files already on the SERVER.
+
+Proposed: an example line in the skill, e.g.
+`lna-client.sh device <avd> install _out/<job-id>/<project>/<module>/build/outputs/apk/<variant>/<name>.apk`,
+and the words "a job's outputs install from here: no pull needed".
+
+## L-18: reinstalling over another key's app, and uninstalling what is not there
+
+`install <avd> <app>.apk <test>.apk` on an AVD that held the app from a build signed with another key:
+
+```
+Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package <package> signatures do not match newer version; ignoring!]
+RESULT device install fail exit=1
+```
+
+Seen four times in two days. One of them was at the end of an `itest`, after its full build, which then
+had to run again. The fix each time was `device <avd> uninstall <package>` for both packages, then the
+install again. And `device … uninstall` of a package that is not installed is itself a failure:
+
+```
+Failure [DELETE_FAILED_INTERNAL_ERROR]
+RESULT device uninstall fail exit=1
+```
+
+So a script that uninstalls first, to be safe, fails when there was nothing to remove. The skill
+already gives `device <avd> uninstall` as the usual session uninstall, and `avd uninstall` only for an
+app stored in the AVD (`client/skills/lna-android-remote/SKILL.md:200-207`). What is missing is a
+one-step replace, inside `itest` too, and an uninstall that does not fail when there is nothing to
+remove.
+
+Proposed:
+- (a) A word `replace` for `device <avd> install`, `install` and `itest`: on
+  `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, uninstall that package for this session (the AVD boots
+  `-read-only`, so the stored app is back after `avd stop`), install once more, and say so.
+- (b) `device … uninstall` of a package that `pm list packages` does not list answers `pass`, with
+  "not installed".
+
+## L-19: an AVD that stopped under a running job does not say why
+
+An instrumented run of about 3 min ended:
+
+```
+device logs: none (no AVD of lna runs as emulator-5554 (any more): it stopped; avd start it again)
+RESULT <job-id> fail exit=255 tests=0 failed=0 skipped=0
+```
+
+The emulator's log ended with `Failed to bind to texture: invalid color buffer` lines and then
+`lna-emud: the emulator exited 0`. It was not the idle stop, with the default `LNA_EMU_IDLE_MIN` of 60 min:
+the run's `device` call touched the AVD when it started (`server/lna_job/emu.py:468`). Nor another
+CLIENT's `avd stop`, which is refused for an AVD of another CLIENT (`server/lna_job/emu.py:436-437`).
+Open: another session of the same CLIENT, the SERVER's user, or the emulator ending by itself. The refusal (`server/lna_job/emu.py:221`) names no cause, and the reaper writes
+"reaped idle emulator" only to lna-server's own output (`server/lna_job/jobs.py:61`). The run was lost
+and its cause not found.
+
+Proposed: whatever stops an AVD writes the reason into its state before it goes: idle at a given
+time, `avd stop` by a given CLIENT, the SERVER's user, or the emulator's own exit code. A refusal for
+a stopped AVD then quotes that reason.
+
+## L-20: `fail exit=0` on an instrumented RESULT
+
+```
+RESULT <job-id> fail exit=0 tests=2 failed=1
+```
+
+The verdict is right. But `exit=` is the exit code of `adb shell am instrument`
+(`server/lna_job/devices.py:239`), which is 0 whether the tests fail or not. A reader, or a filter that
+looks for `exit=0`, takes it for a pass.
+
+Proposed: call it `adb_exit=` on instrumented results, or leave it out where the verdict comes from
+the test results.
