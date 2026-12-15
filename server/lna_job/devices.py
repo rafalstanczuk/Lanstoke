@@ -272,6 +272,9 @@ def device(avd, action, args):
             else:
                 out = "not installed again"
         jobio.say(out or "ok")
+        if rc != 0 and "replace" not in words and (pkg := incompatible_pkg(out)):
+            jobio.say(f"hint: {pkg} on {avd} is signed with another key: add replace to uninstall it for this session "
+                      f"and install once more")
         jobio.say(jobio.hashes_line())
         jobio.say(f"RESULT device install {'pass' if rc == 0 else 'fail'} exit={rc} sha256={hexd}")
         return 0 if rc == 0 else 1

@@ -351,6 +351,7 @@ client/                       runs on each CLIENT
   tests/client-test.sh        lna-client.sh against a fake ssh
 lib/lna_setup.py              both installers
 lib/tests/install-test.sh     the installers in a fake home
+benchmarks/                   measured effects of a change (what a CLIENT's Claude session spends)
 keys/README.md                why keys/ stays on each machine (git ignores the rest of keys/)
 keys/peers/<name>.pub         CLIENT public keys (accepted only by a y on the SERVER), local
 keys/servers/<name>.pub       SERVER host keys, so a CLIENT can check what it connects to, local
@@ -384,6 +385,10 @@ Add `LNA_REAL_APP_APK`, `LNA_REAL_TEST_APK`, `LNA_REAL_RUNNER=<test-pkg>/<runner
 two Orchestrator APKs (`LNA_REAL_ORCH_APK`, `LNA_REAL_SERVICES_APK`, from the Gradle cache:
 `androidx.test/orchestrator`, `androidx.test.services/test-services`) to run `instrument` and
 `orchestrate` too. The script's header lists every setting.
+
+`benchmarks/` holds measurements of a change, e.g. what the APK hashes in every answer saved a CLIENT's
+Claude session ([apk-hashes-client-tokens.md](benchmarks/apk-hashes-client-tokens.md)); the harness is
+`server/tests/bench-client-tokens.sh`.
 
 ## Secrets
 

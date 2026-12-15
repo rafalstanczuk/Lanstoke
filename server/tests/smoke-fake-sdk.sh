@@ -226,6 +226,8 @@ check "install: RESULT names the installed file's sha256" 0 \
 # L-18: replace uninstalls the same app signed with another key for this session, then installs once more
 touch "$T/sdk/platform-tools/adb.incompatible"
 check "install over another key's app: fails without replace" 1 "RESULT device install fail exit=1" device fakeavd install _in/o.apk
+check "install over another key's app without replace: a hint names the word" 1 \
+  "hint: a.b on fakeavd is signed with another key: add replace to uninstall it" device fakeavd install _in/o.apk
 check "install replace: the other key's app uninstalled for this session, installed again" 0 \
   "replace: a.b on fakeavd was signed with another key; uninstalled it for this session (the AVD boots -read-only: an app stored in it is back after avd stop): Success" \
   device fakeavd install _in/o.apk replace queryable
@@ -609,7 +611,8 @@ if [[ "$(grep -c GRADLEW "$T/replace.calls")" == 2 ]] && ! grep -q "install=repl
 then echo "PASS test install=replace: two Gradle runs, the default task kept, the word never reaches Gradle"
 else echo "FAIL test install=replace: $(cat "$T/replace.calls")"; fails=$((fails + 1)); fi
 touch "$T/sdk/platform-tools/adb.incompatible"; : > "$T/replace.calls"
-check "test without install=replace: the failure stands, Gradle runs once" 1 "INSTALL_FAILED_UPDATE_INCOMPATIBLE" test RProj fakeavd
+check "test without install=replace: the failure stands, Gradle runs once" 1 \
+  "hint: a.b on the AVD is signed with another key: add install=replace to uninstall it" test RProj fakeavd
 [[ "$(grep -c GRADLEW "$T/replace.calls")" == 1 ]] && echo "PASS test without install=replace: one Gradle run" \
   || { echo "FAIL test without install=replace: $(cat "$T/replace.calls")"; fails=$((fails + 1)); }
 # as seen on the SERVER after a failed run: the other key's app was gone already (DELETE_FAILED_INTERNAL_ERROR)
@@ -802,6 +805,15 @@ ok("collect: each package's sha256 and size, from the copy in _out",
    all(h == hashlib.sha256((m.WS / a).read_bytes()).hexdigest() and n == (m.WS / a).stat().st_size
        for a, h, n in arts))
 ok("test summary reads the relocated XML", m.test_summary(proj, time.time() - 5) == (5, 1, ["a.X#t1"]))
+agp = m.HOME / "TEST-agp.xml"   # AGP's connected tests: one file a device, a <testsuites> root over each class
+agp.write_text('<?xml version="1.0"?>\n<testsuites tests="9" failures="1" errors="0" skipped="2">\n'
+               '  <testsuite name="a.A" tests="2" failures="0" errors="0"><testcase name="t" classname="a.A" /></testsuite>\n'
+               '  <testsuite name="b.B" tests="7" failures="1" errors="0">\n'
+               '    <testcase name="u" classname="b.B" time="1">\n      <failure>boom</failure></testcase></testsuite>\n</testsuites>\n')
+ok("test counts: a <testsuites> root's totals, not its first class's", m.suite_counts(agp) == (9, 1, ["b.B#u"]))
+agp.write_text('<testsuites><testsuite name="a" tests="2" failures="0" errors="1"/>'
+               '<testsuite name="b" tests="3" failures="1" errors="0"/></testsuites>')
+ok("test counts: a root without totals sums every <testsuite>", m.suite_counts(agp)[:2] == (5, 2))
 nr = m.not_run_tests(proj, "> Task :core-lib:test UP-TO-DATE\n> Task :x:..:test UP-TO-DATE\n> Task :evil:test UP-TO-DATE\n")
 ok("L-16: a relocated build's up-to-date test task is matched by its last name, never through .. or a link",
    nr[:3] == (5, 1, 1) and m.test_summary(proj, time.time() - 5, skip=nr[3]) == (0, 0, []))

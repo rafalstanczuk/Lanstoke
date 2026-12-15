@@ -163,13 +163,17 @@ def earlier_apks(proj, t0, limit=20):
 
 
 def suite_counts(x):
-    """(tests, failures + errors, failed Class#method names) of one TEST-*.xml."""
-    txt = x.read_text(errors="replace")[:500000]
-    tests = fails = 0
-    m = re.search(r"<testsuite\b[^>]*>", txt)
-    if m:
-        g = lambda k: int((re.search(rf'\b{k}="(\d+)"', m.group(0)) or [0, 0])[1])
-        tests, fails = g("tests"), g("failures") + g("errors")
+    """(tests, failures + errors, failed Class#method names) of one TEST-*.xml. A JVM test task writes one
+    <testsuite> a file; AGP's connected tests write one file a device, a <testsuites> root over a <testsuite> for
+    each class (on the SERVER: 209 tests, of which only the first class's 2 were counted). The root's totals count
+    when it has them, else the sum of every <testsuite>."""
+    txt = x.read_text(errors="replace")[:20_000_000]
+    g = lambda tag, k: int((re.search(rf'\b{k}="(\d+)"', tag) or [0, 0])[1])
+    root = re.search(r"<testsuites\b[^>]*>", txt)
+    tags = ([root.group(0)] if root and re.search(r'\btests="\d+"', root.group(0))
+            else [s.group(0) for s in re.finditer(r"<testsuite\b[^>]*>", txt)])
+    tests = sum(g(t, "tests") for t in tags)
+    fails = sum(g(t, "failures") + g(t, "errors") for t in tags)
     names = [f"{tc.group(2)}#{tc.group(1)}"
              for tc in re.finditer(r'<testcase name="([^"]+)" classname="([^"]+)"[^>]*>\s*<(failure|error)', txt)]
     return tests, fails, names
@@ -407,6 +411,10 @@ def do_gradle(proj_name, args, serial=None, kind="gradle", replace=False):
                 log_from = (settings.LOGS / f"{jobio.JOB_ID}.log").stat().st_size
                 rc = box.box_run([str(proj / "gradlew"), "--console=plain", *gargs], proj, box.box_env(serial, env),
                                  int(settings.CONF["LNA_GRADLE_MAX_MIN"]) * 60)
+            if serial and rc not in (0, 124, 255) and not replace and (
+                    pkg := devices.incompatible_pkg(jobio.job_log(log_from))):
+                jobio.say(f"hint: {pkg} on the AVD is signed with another key: add install=replace to uninstall it for "
+                          f"this session and test once more")
         verdict = "pass" if rc == 0 else ("aborted" if rc in (124, 255) else "fail")
     except KeyboardInterrupt:
         verdict, rc = "aborted", 130
