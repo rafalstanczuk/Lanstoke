@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """SDK packages: their state (installed, unfinished), sdk install, a build's missing packages."""
 import re
 import shutil
@@ -78,14 +78,14 @@ def sdk_pkg_state(rel):
 
 def sdk_half_aside(rel):
     """Move a half-installed package that holds nothing but the installer's .installer folder out of the SDK
-    (to LNA_HOME/sdk-half/), so that an install can start over. Anything else in it stays for the owner."""
+    (to LSK_HOME/sdk-half/), so that an install can start over. Anything else in it stays for the owner."""
     d = settings.SDK / rel
     if sdk_pkg_state(rel) != "half":
         return False
     if {p.name for p in d.iterdir()} - {".installer"}:
         jobio.say(f"{rel}: an unfinished install with more than .installer in it; left for {settings.HOST}'s user")
         return False
-    dest = settings.LNA / "sdk-half" / f"{rel.replace('/', '_')}.{int(time.time())}"
+    dest = settings.LSK / "sdk-half" / f"{rel.replace('/', '_')}.{int(time.time())}"
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(d), str(dest))
     jobio.say(f"{rel}: an unfinished install (only .installer) moved to {dest}")
@@ -134,20 +134,20 @@ def sdk_missing(text):
 def sdk_half_line():
     half = [f"{d}/{p.name}" for d in ("platforms", "build-tools", "ndk", "cmake") for p in sorted((settings.SDK / d).glob("*"))
             if p.is_dir() and sdk_pkg_state(f"{d}/{p.name}") in ("half", "installing")]
-    return (f"sdk: unfinished installs, not usable: {' '.join(half)} (lna-client.sh sdk install <it> installs it "
+    return (f"sdk: unfinished installs, not usable: {' '.join(half)} (lsk-client.sh sdk install <it> installs it "
             f"again; or {settings.HOST}'s user, in Android Studio's SDK Manager)") if half else ""
 
 
 def sdk_auto_install():
-    """After a failed build: install the SDK platforms and build-tools it asked for (LNA_SDK_AUTO_INSTALL=on).
+    """After a failed build: install the SDK platforms and build-tools it asked for (LSK_SDK_AUTO_INSTALL=on).
     True when each was installed and the build may run again."""
     pkgs = [p for p in sdk_missing(jobio.job_log()) if sdk_pkg_state(p) != "ok"]
-    if not pkgs or settings.CONF["LNA_SDK_AUTO_INSTALL"] != "on" or avds.cmdline_tools_missing() \
+    if not pkgs or settings.CONF["LSK_SDK_AUTO_INSTALL"] != "on" or avds.cmdline_tools_missing() \
             or not all(AUTO_PKG.match(p) for p in pkgs):
         return False
     for p in pkgs:
         jobio.say(f"the build needs {p}, which {settings.HOST}'s SDK lacks{' (an unfinished install)' if sdk_pkg_state(p) != 'missing' else ''}: "
-            f"installing it (LNA_SDK_AUTO_INSTALL=on) ...")
+            f"installing it (LSK_SDK_AUTO_INSTALL=on) ...")
         try:
             ok = sdk_install(p)
         except (jobio.Refuse, subprocess.TimeoutExpired, OSError) as e:       # the sdk lock busy, a stuck download

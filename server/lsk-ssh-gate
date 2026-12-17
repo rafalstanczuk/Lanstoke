@@ -1,21 +1,21 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
-"""lna-ssh-gate <peer>: SSH forced command for LNA peers.
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
+"""lsk-ssh-gate <peer>: SSH forced command for Lanstoke peers.
 
-authorized_keys line (written by `lna-server.sh add-key <pub> <peer>`):
-  command="<this file> <peer>",restrict,from="<lan>/24" ssh-ed25519 AAAA... lna:<peer>
+authorized_keys line (written by `lsk-server.sh add-key <pub> <peer>`):
+  command="<this file> <peer>",restrict,from="<lan>/24" ssh-ed25519 AAAA... lsk:<peer>
 
 The peer name comes from that line (set by the host's user), never from the peer.
 Two kinds of request arrive in $SSH_ORIGINAL_COMMAND:
-  * rsync (code up / results down): handed to rrsync, jailed to ~/lna/ws/<peer>/;
-    a push of a project that ends well is dated in ~/lna/pushed/<peer>/<project>
+  * rsync (code up / results down): handed to rrsync, jailed to ~/lsk/ws/<peer>/;
+    a push of a project that ends well is dated in ~/lsk/pushed/<peer>/<project>
     (rsync keeps the CLIENT's folder times, so the folder's own date says nothing)
   * job words (gradle, test, avd, device, ...): forwarded to the local
-    lna-server (127.0.0.1), which runs lna-job and logs everything. A leading word "stream" asks
-    for a resumable answer (lna-server.py: "STREAM <id>" first, "END <id> exit=<n>" last; after a
+    lsk-server (127.0.0.1), which runs lsk-job and logs everything. A leading word "stream" asks
+    for a resumable answer (lsk-server.py: "STREAM <id>" first, "END <id> exit=<n>" last; after a
     dropped connection the CLIENT sends "events <id> from=<bytes>").
-Nothing is ever given to a shell. If lna-server is stopped, both are answered with a DOWN line
+Nothing is ever given to a shell. If lsk-server is stopped, both are answered with a DOWN line
 (exit 3): not a rule like REFUSE, the SERVER's user can start it again.
 """
 import http.client
@@ -30,7 +30,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WORD = re.compile(r"^[A-Za-z0-9._:=,/@+*#$%-]{1,256}$")
-PROJECT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")      # lna-job's project names
+PROJECT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")      # lsk-job's project names
 PIECE = 4096       # written after each select(): a pipe or socket that is writable takes this much without blocking
 
 
@@ -48,9 +48,9 @@ def read_conf(path):
     return out
 
 
-# Settings: environment, then <repo>/lna.local.conf (this machine's setup).
-LOCAL = read_conf(os.environ.get("LNA_CONF") or HERE.parent / "lna.local.conf")
-LNA_HOME = Path(os.environ.get("LNA_HOME") or LOCAL.get("LNA_HOME") or Path.home() / "lna")
+# Settings: environment, then <repo>/lsk.local.conf (this machine's setup).
+LOCAL = read_conf(os.environ.get("LSK_CONF") or HERE.parent / "lsk.local.conf")
+LSK_HOME = Path(os.environ.get("LSK_HOME") or LOCAL.get("LSK_HOME") or Path.home() / "lsk")
 
 
 def conf(key, default):
@@ -58,7 +58,7 @@ def conf(key, default):
 
 
 def port():
-    return int(conf("LNA_PORT", "8765"))
+    return int(conf("LSK_PORT", "8765"))
 
 
 def server_up():
@@ -71,41 +71,41 @@ def server_up():
 
 
 def down():
-    """The DOWN line: lna-server does not answer. server.pid tells how it ended: lna-server.sh stop
+    """The DOWN line: lsk-server does not answer. server.pid tells how it ended: lsk-server.sh stop
     removes it; a kill, a crash or the end of the session that started it leaves it."""
-    pidf = LNA_HOME / "server.pid"
+    pidf = LSK_HOME / "server.pid"
     try:
         pid = int(pidf.read_text().strip())
     except (OSError, ValueError):
-        how = "it was stopped (lna-server.sh stop) or never started"
+        how = "it was stopped (lsk-server.sh stop) or never started"
     else:
         try:
             os.kill(pid, 0)
             how = f"its process {pid} is alive but does not answer"
         except ProcessLookupError:
-            how = "it ended without lna-server.sh stop (killed or crashed; its log: ~/lna/logs/server.out)"
+            how = "it ended without lsk-server.sh stop (killed or crashed; its log: ~/lsk/logs/server.out)"
         except OSError:
             how = f"its process {pid} is alive but does not answer"
-    return (f"DOWN lna-server is not running on this host: {how}. "
-            "Ask the SERVER's user to start it (SERVER: server/lna-server.sh start)")
+    return (f"DOWN lsk-server is not running on this host: {how}. "
+            "Ask the SERVER's user to start it (SERVER: server/lsk-server.sh start)")
 
 
 def tlog(msg):
-    with open(LNA_HOME / "logs" / "server.log", "a") as f:
+    with open(LSK_HOME / "logs" / "server.log", "a") as f:
         f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')},000 INFO {msg}\n")
 
 
 def elog(kind, msg):
-    """One entry in logs/errors.log (with lna-server and lna-job), never raising."""
+    """One entry in logs/errors.log (with lsk-server and lsk-job), never raising."""
     try:
-        f = LNA_HOME / "logs" / "errors.log"
+        f = LSK_HOME / "logs" / "errors.log"
         if f.exists() and f.stat().st_size > 5 * 2**20:
             os.replace(f, f.with_name("errors.log.1"))
         peer = sys.argv[1] if len(sys.argv) > 1 else ""
         ip = os.environ.get("SSH_CLIENT", "?").split(" ")[0]
         req = os.environ.get("SSH_ORIGINAL_COMMAND", "")[:300]
         with open(f, "a") as fh:
-            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} lna-ssh-gate {kind} peer={peer!r} ssh:{ip} "
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} lsk-ssh-gate {kind} peer={peer!r} ssh:{ip} "
                      f"request={req!r}: {' | '.join(str(msg).splitlines())}\n")
     except OSError:
         pass
@@ -132,9 +132,9 @@ def pushed_project(req):
 def main():
     peer = sys.argv[1] if len(sys.argv) > 1 else ""
     if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$", peer):
-        return refuse("REFUSE this key has no peer name; ask the host's user to re-add it with lna-server.sh add-key")
-    if peer == "local":       # lna-job's name for this host's own user, who may stop any AVD: never a CLIENT's
-        return refuse("REFUSE 'local' is this host's own user in lna, not a CLIENT name; the host's user re-adds this "
+        return refuse("REFUSE this key has no peer name; ask the host's user to re-add it with lsk-server.sh add-key")
+    if peer == "local":       # lsk-job's name for this host's own user, who may stop any AVD: never a CLIENT's
+        return refuse("REFUSE 'local' is this host's own user in Lanstoke, not a CLIENT name; the host's user re-adds this "
                       "key under another name (server/install.sh add-peer <name>)")
     req = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
     ip = os.environ.get("SSH_CLIENT", "?").split(" ")[0]
@@ -142,7 +142,7 @@ def main():
     if req.startswith("rsync --server"):
         if not server_up():
             return refuse(down(), 3, sys.stderr)
-        ws = LNA_HOME / "ws" / peer
+        ws = LSK_HOME / "ws" / peer
         (ws / "_out").mkdir(parents=True, exist_ok=True)
         tlog(f"SYNC {'down' if ' --sender' in req else 'up  '} ssh:{ip} peer={peer}")
         argv = ["rrsync", "-munge", "-no-lock", str(ws)]
@@ -154,7 +154,7 @@ def main():
         if rc:
             elog("SYNC", f"upload of {name} ended with rsync exit {rc}")
         if rc == 0:
-            stamp = LNA_HOME / "pushed" / peer / name
+            stamp = LSK_HOME / "pushed" / peer / name
             try:                               # the push itself went well: a failed stamp must not fail it
                 stamp.parent.mkdir(parents=True, exist_ok=True)
                 stamp.write_text(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
@@ -169,21 +169,21 @@ def main():
     if not words or len(req) > 4000 or len(words) > 60 or not all(WORD.match(w) for w in words):
         return refuse("REFUSE malformed request. usage: ssh <host> <job> [args]   (try: help)")
     try:
-        token = (LNA_HOME / "server.token").read_text().strip()
+        token = (LSK_HOME / "server.token").read_text().strip()
         c = http.client.HTTPConnection("127.0.0.1", port(), timeout=7200)
         c.request("POST", "/job", json.dumps({"job": words[0], "args": words[1:]}),
                   {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
-                   "X-LNA-Via": f"ssh:{ip}", "X-LNA-Peer": peer, "X-LNA-Stream": "1" if stream else "0"})
+                   "X-LSK-Via": f"ssh:{ip}", "X-LSK-Peer": peer, "X-LSK-Stream": "1" if stream else "0"})
         r = c.getresponse()
     except (OSError, ValueError):
         return refuse(down(), 3)
-    stall_s = float(conf("LNA_GATE_STALL_S", "300"))   # sshd takes nothing this long: the link is dead
+    stall_s = float(conf("LSK_GATE_STALL_S", "300"))   # sshd takes nothing this long: the link is dead
     sys.stdout.flush()
     fd = sys.stdout.fileno()
     while True:
         try:
             chunk = r.read1(65536)
-        except OSError:                       # lna-server stopped mid-answer (an update): the CLIENT resumes
+        except OSError:                       # lsk-server stopped mid-answer (an update): the CLIENT resumes
             return 3
         if not chunk:
             break

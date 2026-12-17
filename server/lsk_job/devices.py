@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """Device actions on a running AVD (install, screenshot, instrument, logcat, ...)."""
 import hashlib
 import os
@@ -302,8 +302,8 @@ def device(avd, action, args):
             jobio.out_write("screen.png", r.stdout)
             rc, out = r.returncode, f"saved _out/{jid}/screen.png ({len(r.stdout)} bytes)"
         elif action == "ui-dump":
-            adb(serial, "shell", "uiautomator", "dump", "/sdcard/lna-ui.xml")
-            rc, xml = adb(serial, "exec-out", "cat", "/sdcard/lna-ui.xml")
+            adb(serial, "shell", "uiautomator", "dump", "/sdcard/lsk-ui.xml")
+            rc, xml = adb(serial, "exec-out", "cat", "/sdcard/lsk-ui.xml")
             jobio.out_write("ui.xml", xml)
             out = f"saved _out/{jid}/ui.xml ({len(xml)} chars)"
         else:
@@ -331,10 +331,10 @@ def device(avd, action, args):
             argv = ["am", "instrument", "-w", "-r", *extras, args[0]]
         else:
             # the Orchestrator runs each test in its own process; started through test-services' shell
-            # executor. lna-job reads its path itself: no $(...) reaches the guest's shell.
+            # executor. lsk-job reads its path itself: no $(...) reaches the guest's shell.
             services = pkg_path(serial, SERVICES_PKG)
             if not services or not pkg_path(serial, ORCH_PKG):
-                raise jobio.Refuse(f"orchestrate needs {ORCH_PKG} and {SERVICES_PKG} on the AVD: lna-client.sh install "
+                raise jobio.Refuse(f"orchestrate needs {ORCH_PKG} and {SERVICES_PKG} on the AVD: lsk-client.sh install "
                              f"<avd> queryable orchestrator-<v>.apk test-services-<v>.apk (from androidx.test)")
             argv = [f"CLASSPATH={services}", "app_process", "/", SHELL_MAIN, "am", "instrument", "-r", "-w",
                     *extras, "-e", "targetInstrumentation", args[0], ORCH_RUNNER]
@@ -348,7 +348,7 @@ def device(avd, action, args):
             f"{pkg} " + (f"({jobio.mb(n)}) sha256={hexd}" if hexd else note) for pkg, hexd, n, note in builds))
         device_logs_start(serial)
         rc, text = stream_job(emu.adb_argv(serial, "shell", *argv),
-                              int(settings.CONF["LNA_GRADLE_MAX_MIN"]) * 60, f"{action}.txt")
+                              int(settings.CONF["LSK_GRADLE_MAX_MIN"]) * 60, f"{action}.txt")
         emu.emu_touch(avd)
         device_logs_save(serial)
         n, failed, skipped, names, finished = instrument_summary(text)
@@ -394,10 +394,10 @@ def device(avd, action, args):
         emu.emu_touch(avd)
     elif action == "pull" and len(args) == 1 and DEV_PATH.match(args[0]) and ".." not in args[0].split("/"):
         jid = jobio.job_start("pull", ["device", avd, action, *args])
-        # adb writes into a folder of lna's, out of the box's reach; each file then goes to _out/<id>/pulled/
+        # adb writes into a folder of Lanstoke's, out of the box's reach; each file then goes to _out/<id>/pulled/
         # following no link there (S-4)
         os.close(jobio.walk_dirs(jobio.out_fd(), ["pulled"]))
-        tmp = settings.LNA / "tmp" / jid
+        tmp = settings.LSK / "tmp" / jid
         tmp.mkdir(mode=0o700, parents=True)
         try:
             rc, out = adb(serial, "pull", args[0], str(tmp) + "/", timeout=600)

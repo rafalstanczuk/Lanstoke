@@ -1,21 +1,21 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
-"""lna-netd: the only network a peer's box (S-1) or AVD (S-3) gets. Started by lna-job, OUTSIDE their network
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
+"""lsk-netd: the only network a peer's box (S-1) or AVD (S-3) gets. Started by lsk-job, OUTSIDE their network
 namespace, as the parent of the bwrap that makes it:
 
-    lna-netd <sock> <log> <who> [--dns <dns-sock>] -- <argv...>
+    lsk-netd <sock> <log> <who> [--dns <dns-sock>] -- <argv...>
 
 It serves an HTTP proxy on the UNIX socket <sock>, never on TCP: CONNECT host:port, and plain-HTTP requests
 with an absolute URI. Names are resolved here, and only global addresses are used: this host's loopback (its
-adb server, lna-server), the LAN, link-local and other special ranges are refused (403), whatever name or
+adb server, lsk-server), the LAN, link-local and other special ranges are refused (403), whatever name or
 address was asked for; the connection goes to the address checked, so a name cannot change it afterwards.
-Every target goes to <log> with <who>. Inside the namespace a relay (lna-boxd, lna-emud) turns a 127.0.0.1
+Every target goes to <log> with <who>. Inside the namespace a relay (lsk-boxd, lsk-emud) turns a 127.0.0.1
 port into <sock>. With --dns, DNS queries arriving on <dns-sock> (a stream: 2-byte length, the query) are
 passed to this host's resolver (its /etc/resolv.conf) and answered the same way; an answer may name any
 address, but a connection still goes only where the proxy allows.
 
-<argv> runs as this process's child: lna-netd forwards TERM and INT to it, lives exactly as long as it, and
+<argv> runs as this process's child: lsk-netd forwards TERM and INT to it, lives exactly as long as it, and
 exits with its exit code (bwrap --die-with-parent ends the child if this process is killed).
 """
 import ipaddress
@@ -286,7 +286,7 @@ def main(argv):
     if len(argv) >= 5 and argv[3] == "--dns":
         dns, argv = argv[4], argv[:3] + argv[5:]
     if len(argv) < 5 or argv[3] != "--":
-        print("usage: lna-netd <sock> <log> <who> [--dns <dns-sock>] -- <argv...>", file=sys.stderr)
+        print("usage: lsk-netd <sock> <log> <who> [--dns <dns-sock>] -- <argv...>", file=sys.stderr)
         return 2
     sock, logpath, who, cmd = argv[0], argv[1], argv[2], argv[4:]
     threading.Thread(target=serve, args=(listen(sock), logpath, who), daemon=True).start()

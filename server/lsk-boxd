@@ -1,9 +1,9 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
-"""lna-boxd: supervisor INSIDE a peer's bubblewrap sandbox ("box").
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
+"""lsk-boxd: supervisor INSIDE a peer's bubblewrap sandbox ("box").
 
-Started by lna-job (never by a peer). Listens on a UNIX socket in the box dir.
+Started by lsk-job (never by a peer). Listens on a UNIX socket in the box dir.
 Each connection sends one JSON line {"argv": [...], "cwd": "...", "env": {...}}
 and gets frames back:  b"O"+len+bytes (output)  ...  b"X"+len+b"<exit code>".
 If the caller closes its side (cancel, timeout, a dropped job), the command's
@@ -15,7 +15,7 @@ Gradle daemons started by commands stay alive inside the box (warm builds)
 until the box has been idle for IDLE seconds; then the box exits and the
 kernel kills everything left in its PID namespace.
 --relay=PORT=PATH (repeatable; a box with a network of its own): 127.0.0.1:PORT inside the box is relayed to the
-UNIX socket PATH outside it (lna-netd's proxy, or a test job's bridge to its AVD's own adb server). While nobody
+UNIX socket PATH outside it (lsk-netd's proxy, or a test job's bridge to its AVD's own adb server). While nobody
 serves PATH, a connection is closed at once; on the relay to adb.sock, after its first request, and an adb
 device-tracking request is held instead, quietly, and sent on once PATH is served (L-21: AGP's ddmlib, refused or closed at once, asks again at once
 and logs two lines each time into the next build's output).
@@ -103,7 +103,7 @@ def handle(conn):
         if req.get("ping"):
             conn.sendall(b"PONG")
             return
-        if req.get("exit"):                    # sent by lna-job (box stop / remove-peer)
+        if req.get("exit"):                    # sent by lsk-job (box stop / remove-peer)
             conn.sendall(b"BYE!")              # conn stays open: its EOF tells the caller we exited
             print(f"{time.strftime('%F %T')} box stop requested", flush=True)
             shutdown()

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """Tables for bench-client-tokens.sh: what a CLIENT's Claude session spends, by version and scenario.
 
     python3 -I -B bench_tokens.py report <out>         markdown on stdout
@@ -11,9 +11,9 @@ Read from each session's stream-json (claude -p --output-format stream-json --ve
   API-equivalent cost, turns, permission denials, the final answer;
 - each API call's context (input + cache writes + cache reads at its start, final in the stream). The growth
   from one call to the next is what the previous call added: its own output kept in context plus its tool
-  results. That growth is put on the call's tool results, split by their sizes, so lna-client.sh's answers
+  results. That growth is put on the call's tool results, split by their sizes, so lsk-client.sh's answers
   get a token figure counted by the real tokenizer.
-Calibration sessions (cat of known files) give tokens per byte for lna's answers, hex and the skill text.
+Calibration sessions (cat of known files) give tokens per byte for Lanstoke's answers, hex and the skill text.
 Grading is by fixed lines the prompts ask for (TESTS:, TESTED-APP-SHA256:, TESTED-BUILD-MATCHES:), never by a model.
 """
 import json
@@ -81,31 +81,31 @@ def session(path):
                 usage[k] = usage.get(k, 0) + v
     result = ends[-1] if ends else None
 
-    def is_lna(u):
-        return u["name"] == "Bash" and re.search(r"(^|[;&|(]\s*|\s)lna-client\.sh\b", u["input"].get("command", ""))
+    def is_lsk(u):
+        return u["name"] == "Bash" and re.search(r"(^|[;&|(]\s*|\s)lsk-client\.sh\b", u["input"].get("command", ""))
 
-    # an lna call run in the background: its answer is read later from the task's output file (Read, Monitor,
-    # cat): those calls carry lna's answer, so they count as lna's too
+    # a Lanstoke call run in the background: its answer is read later from the task's output file (Read, Monitor,
+    # cat): those calls carry Lanstoke's answer, so they count as Lanstoke's too
     bg = []
     for u in uses:
-        if is_lna(u) and u["input"].get("run_in_background"):
+        if is_lsk(u) and u["input"].get("run_in_background"):
             m = re.search(r"written to: (\S+?\.output)", u["text"])
             if m:
                 bg.append(m.group(1))
-        elif bg and not is_lna(u) and any(p in json.dumps(u["input"]) for p in bg):
-            u["lna_read"] = True
-    lna = [u for u in uses if is_lna(u) or u.get("lna_read")]
+        elif bg and not is_lsk(u) and any(p in json.dumps(u["input"]) for p in bg):
+            u["lsk_read"] = True
+    lsk = [u for u in uses if is_lsk(u) or u.get("lsk_read")]
 
     def is_check(u):
         """A call spent on telling which build ran: hashing, pulled outputs, what the AVD has installed."""
         text = json.dumps(u["input"])
-        return bool(re.search(r"sha256sum|md5sum|pm (path|list)|dumpsys package|\.lna/out|apks/|\bpull\b|logcat", text))
+        return bool(re.search(r"sha256sum|md5sum|pm (path|list)|dumpsys package|\.lsk/out|apks/|\bpull\b|logcat", text))
 
-    skill = [u for u in uses if u["name"] == "Skill" and "lna-android-remote" in json.dumps(u["input"])]
+    skill = [u for u in uses if u["name"] == "Skill" and "lsk-android-remote" in json.dumps(u["input"])]
     return {
         "file": str(path),
         "model": (init or {}).get("model"),
-        "skills_offered": "lna-android-remote" in json.dumps((init or {}).get("skills", [])),
+        "skills_offered": "lsk-android-remote" in json.dumps((init or {}).get("skills", [])),
         "fresh_input": usage.get("input_tokens", 0),
         "cache_write": usage.get("cache_creation_input_tokens", 0),
         "cache_read": usage.get("cache_read_input_tokens", 0),
@@ -119,14 +119,14 @@ def session(path):
         "peak_context": max((c["ctx"] for c in calls), default=0),
         "seconds": sum(e.get("duration_ms") or 0 for e in ends) / 1000,
         "tool_calls": len(uses),
-        "lna_calls": sum(1 for u in lna if not u.get("lna_read")),
-        "lna_reads": sum(1 for u in lna if u.get("lna_read")),
-        "other_calls": len(uses) - len(lna) - len(skill),
+        "lsk_calls": sum(1 for u in lsk if not u.get("lsk_read")),
+        "lsk_reads": sum(1 for u in lsk if u.get("lsk_read")),
+        "other_calls": len(uses) - len(lsk) - len(skill),
         "flooded": sum(u["text"].count("E/DeviceMonitor") for u in uses),
         "denied": sum(len(e.get("permission_denials") or []) for e in ends),
         "check_calls": sum(1 for u in uses if is_check(u)),
-        "lna_bytes": sum(u["bytes"] for u in lna),
-        "lna_tokens": sum(u["tokens"] or 0 for u in lna),
+        "lsk_bytes": sum(u["bytes"] for u in lsk),
+        "lsk_tokens": sum(u["tokens"] or 0 for u in lsk),
         "skill_tokens": sum(u["tokens"] or 0 for u in skill),
         "commands": [u["input"].get("command", u["name"]) if u["name"] == "Bash" else u["name"] for u in uses],
         "answer": "\n".join(e.get("result") or "" for e in ends),
@@ -282,8 +282,8 @@ def layer_a(out, cal):
 
 
 METRICS = [("total_input", 0), ("cache_read", 0), ("cache_write", 0), ("fresh_input", 0), ("output", 0),
-           ("cost_usd", 3), ("turns", 0), ("lna_calls", 0), ("lna_reads", 0), ("other_calls", 0), ("check_calls", 0), ("denied", 0), ("lna_bytes", 0),
-           ("lna_tokens", 0), ("skill_tokens", 0), ("peak_context", 0), ("seconds", 0), ("wall_s", 0), ("stops", 0)]
+           ("cost_usd", 3), ("turns", 0), ("lsk_calls", 0), ("lsk_reads", 0), ("other_calls", 0), ("check_calls", 0), ("denied", 0), ("lsk_bytes", 0),
+           ("lsk_tokens", 0), ("skill_tokens", 0), ("peak_context", 0), ("seconds", 0), ("wall_s", 0), ("stops", 0)]
 
 
 def layer_b(out):
@@ -341,7 +341,7 @@ def layer_b(out):
 def report(out):
     out = Path(out)
     cal = calibration(out)
-    print("# CLIENT session tokens: lna answers before and after\n")
+    print("# CLIENT session tokens: Lanstoke answers before and after\n")
     print("## Calibration (the real tokenizer, from cat of known files)\n")
     if cal:
         print("| label | call overhead | answer (itest) B/token | hex B/token | skill tokens | skill B/token | instrument answer B/token |")
@@ -358,24 +358,24 @@ def report(out):
         print(f"| answer | {labs[0]} tokens | {labs[1]} tokens | Δ |\n|---|---|---|---|")
         for k, name in (("f1", "03-itest"), ("f4", "05-instrument")):
             print(f"| {name} | {a[k]:,} | {b[k]:,} | {b[k] - a[k]:+,} |")
-    print("\n## A: what lna-client.sh prints (no model; run 1 of each label)\n")
+    print("\n## A: what lsk-client.sh prints (no model; run 1 of each label)\n")
     print(layer_a(out, cal))
     print("## B: headless sessions\n")
     print("total_input = fresh + cache writes + cache reads, summed over the session's API calls (what usage limits "
-          "and the API-equivalent cost weigh); lna_tokens = the context growth after each lna-client.sh call (its answer "
+          "and the API-equivalent cost weigh); lsk_tokens = the context growth after each lsk-client.sh call (its answer "
           "plus the call itself), split by answer size where one message made several calls; skill_tokens the same "
-          "for loading the lna skill; peak_context the largest single call.\n")
+          "for loading the Lanstoke skill; peak_context the largest single call.\n")
     text, runs = layer_b(out)
     print(text)
     print("## Per session\n")
     for (scen, lab), rs in sorted(runs.items()):
         for r in rs:
             print(f"- {lab} {scen} #{r['meta'].get('run')}: {fmt(r['total_input'])} in, {fmt(r['output'])} out, "
-                  f"{r['turns']} turns, lna {r['lna_calls']} ({fmt(r['lna_bytes'])} B, {fmt(r['lna_tokens'])} tok), "
-                  f"read later {r['lna_reads']}, other {r['other_calls']}, checks {r['check_calls']}, denied {r['denied']}, "
+                  f"{r['turns']} turns, Lanstoke {r['lsk_calls']} ({fmt(r['lsk_bytes'])} B, {fmt(r['lsk_tokens'])} tok), "
+                  f"read later {r['lsk_reads']}, other {r['other_calls']}, checks {r['check_calls']}, denied {r['denied']}, "
                   f"grade {r['grade']}" + (f", FLOODED ({r['flooded']} DeviceMonitor lines)" if r["flooded"] else "")
                   + (", ERROR" if r["is_error"] else "")
-                  + ("" if r["skills_offered"] else ", lna skill NOT offered"))
+                  + ("" if r["skills_offered"] else ", Lanstoke skill NOT offered"))
 
 
 def main(argv):

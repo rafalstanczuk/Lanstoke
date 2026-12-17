@@ -1,65 +1,65 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
-# lna-client.sh: client for an lna Android build server, over SSH. Set up by client/install.sh.
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
+# lsk-client.sh: client for a Lanstoke Android build server, over SSH. Set up by client/install.sh.
 #
-# Jobs (run on the server; see `lna-client.sh help`):
-#   lna-client.sh ping | status | help | projects | jobs | log <id> | cancel <id>
-#   lna-client.sh gradle <project> <tasks/flags...>
-#   lna-client.sh test <project> <avd> [tasks/flags...]
-#   lna-client.sh avd list|start|stop|wipe <avd> | avd uninstall <avd> <package> | avd images
-#   lna-client.sh avd create <name> <system-image> [device=..] [ram=..] [data=..] ... | avd delete <name>
-#   lna-client.sh device <avd> install <ws-path.apk>|screenshot|ui-dump|logcat|tap|text|key|launch|...
-#   lna-client.sh sdk list [filter] | sdk install <package> | box stop | clean <project> | events <stream-id> from=<n>
-#   lna-client.sh remove <project> | remove _out [<job-id>] | remove _in      (your own files on the SERVER)
+# Jobs (run on the server; see `lsk-client.sh help`):
+#   lsk-client.sh ping | status | help | projects | jobs | log <id> | cancel <id>
+#   lsk-client.sh gradle <project> <tasks/flags...>
+#   lsk-client.sh test <project> <avd> [tasks/flags...]
+#   lsk-client.sh avd list|start|stop|wipe <avd> | avd uninstall <avd> <package> | avd images
+#   lsk-client.sh avd create <name> <system-image> [device=..] [ram=..] [data=..] ... | avd delete <name>
+#   lsk-client.sh device <avd> install <ws-path.apk>|screenshot|ui-dump|logcat|tap|text|key|launch|...
+#   lsk-client.sh sdk list [filter] | sdk install <package> | box stop | clean <project> | events <stream-id> from=<n>
+#   lsk-client.sh remove <project> | remove _out [<job-id>] | remove _in      (your own files on the SERVER)
 # Data (rsync over the same SSH key, jailed to your workspace on the server):
-#   lna-client.sh push <local-project-dir> [project]   code up (incremental, --delete; build dirs excluded)
-#   lna-client.sh pull <workspace-path> <local-dir>    results down, e.g. pull _out/<job-id> ./out
-# One-step (push + run + pull results to <dir>/.lna/out/<job-id>/, or with LNA_OUT set to
-# $LNA_OUT/<project>/<job-id>/):
-#   lna-client.sh build <local-dir> <gradle tasks/flags...>
-#   lna-client.sh itest <local-dir> <avd> [tasks/flags...]
-#   lna-client.sh shot  <avd> <local-dir>
-#   lna-client.sh install <avd> [queryable] [replace] <local.apk>...   upload APKs built here (to _in/) and install them
+#   lsk-client.sh push <local-project-dir> [project]   code up (incremental, --delete; build dirs excluded)
+#   lsk-client.sh pull <workspace-path> <local-dir>    results down, e.g. pull _out/<job-id> ./out
+# One-step (push + run + pull results to <dir>/.lsk/out/<job-id>/, or with LSK_OUT set to
+# $LSK_OUT/<project>/<job-id>/):
+#   lsk-client.sh build <local-dir> <gradle tasks/flags...>
+#   lsk-client.sh itest <local-dir> <avd> [tasks/flags...]
+#   lsk-client.sh shot  <avd> <local-dir>
+#   lsk-client.sh install <avd> [queryable] [replace] <local.apk>...   upload APKs built here (to _in/) and install them
 #                                                (queryable: --force-queryable, for the Orchestrator's two APKs)
-#   lna-client.sh run <local-dir> <job words...>  any job, then pull its _out/<id> (logs, errors.txt, logcat.txt)
-#   lna-client.sh --where | --addr <server-ip> <...>
-#   lna-client.sh update [--hook]   this CLIENT's clone, then the SERVER, each to what is pushed (fast-forward only;
-#                                   the SERVER only where its user set LNA_REMOTE_UPDATE=on)
-#   lna-client.sh update --check    where this clone and the SERVER stand against what is pushed; moves nothing
+#   lsk-client.sh run <local-dir> <job words...>  any job, then pull its _out/<id> (logs, errors.txt, logcat.txt)
+#   lsk-client.sh --where | --addr <server-ip> <...>
+#   lsk-client.sh update [--hook]   this CLIENT's clone, then the SERVER, each to what is pushed (fast-forward only;
+#                                   the SERVER only where its user set LSK_REMOTE_UPDATE=on)
+#   lsk-client.sh update --check    where this clone and the SERVER stand against what is pushed; moves nothing
 # On this CLIENT, no SERVER needed: what the Claude skill and its hook give a session, for a person
-#   lna-client.sh --help | -h       this text: every command here, the settings, the exit codes
-#   lna-client.sh skill             the instructions the Claude skill gives a session (its SKILL.md)
-#   lna-client.sh check             client/install.sh check (reads only): tools, key, host key, links, the skill
+#   lsk-client.sh --help | -h       this text: every command here, the settings, the exit codes
+#   lsk-client.sh skill             the instructions the Claude skill gives a session (its SKILL.md)
+#   lsk-client.sh check             client/install.sh check (reads only): tools, key, host key, links, the skill
 #                                   and its hook, the SERVER, its commit and whether it takes update
-#   lna-client.sh hook              runs the skill's hook the way Claude Code does (once a session, before the
+#   lsk-client.sh hook              runs the skill's hook the way Claude Code does (once a session, before the
 #                                   first Bash command) and shows what it would tell the session; like update,
 #                                   it may move this clone and the SERVER
 #
 # Exit codes: 0 pass | 1 job failed, aborted or crashed | 2 refused | 3+ no connection (ssh's own code;
-#   3 with a DOWN line: the SERVER answers but lna-server is stopped there, its user can start it).
+#   3 with a DOWN line: the SERVER answers but lsk-server is stopped there, its user can start it).
 #
-# Optional <project>/.lnaignore: extra rsync exclude patterns for push.
-# LNA_PUSH_GIT=1 also sends .git/ (needed only if the build reads git).
+# Optional <project>/.lskignore: extra rsync exclude patterns for push.
+# LSK_PUSH_GIT=1 also sends .git/ (needed only if the build reads git).
 #
 # IP addresses may change (DHCP). The server is identified by its SSH HOST KEY,
-# pinned once in ~/.ssh/known_hosts under the alias "$LNA_ALIAS" (client/install.sh
+# pinned once in ~/.ssh/known_hosts under the alias "$LSK_ALIAS" (client/install.sh
 # does it), never by its IP. Address lookup order:
-#   1. --addr <ip> or $LNA_ADDR, if given
-#   2. last address that worked (~/.cache/lna/<alias>.addr)
-#   3. mDNS name $LNA_MDNS (default <server>.local), IPv4
+#   1. --addr <ip> or $LSK_ADDR, if given
+#   2. last address that worked (~/.cache/lsk/<alias>.addr)
+#   3. mDNS name $LSK_MDNS (default <server>.local), IPv4
 #   4. scan of this laptop's local /24 network(s) for port 22
 # A candidate is used only if its host key matches the pinned key.
 #
-# Settings: <repo>/lna.local.conf (written by client/install.sh; the environment wins); every key: SETTINGS.md
-#   LNA_SERVER_NAME=<server>  LNA_USER=<account on the server>
-#   derived unless set: LNA_ALIAS=<server>-lna  LNA_MDNS=<server>.local  LNA_SSH_KEY=~/.ssh/lna_<server>
-#   LNA_CONF=<other config file, environment only>  LNA_ADDR=<ip, environment only, as --addr>
-#   LNA_OUT=<dir, optional>: where the one-step commands put results, outside the project tree
-#   LNA_PROJECT=<name, environment only>: the SERVER project build/itest use; default: the folder's name
+# Settings: <repo>/lsk.local.conf (written by client/install.sh; the environment wins); every key: SETTINGS.md
+#   LSK_SERVER_NAME=<server>  LSK_USER=<account on the server>
+#   derived unless set: LSK_ALIAS=<server>-lsk  LSK_MDNS=<server>.local  LSK_SSH_KEY=~/.ssh/lsk_<server>
+#   LSK_CONF=<other config file, environment only>  LSK_ADDR=<ip, environment only, as --addr>
+#   LSK_OUT=<dir, optional>: where the one-step commands put results, outside the project tree
+#   LSK_PROJECT=<name, environment only>: the SERVER project build/itest use; default: the folder's name
 #     (two checkouts in folders with one name would otherwise share one SERVER project)
-# HTTP (opt-in, only if the host set LNA_BIND=0.0.0.0):
-#   LNA_TRANSPORT=http LNA_SERVER=http://<ip>:8765 LNA_TOKEN=<token>
+# HTTP (opt-in, only if the host set LSK_BIND=0.0.0.0):
+#   LSK_TRANSPORT=http LSK_SERVER=http://<ip>:8765 LSK_TOKEN=<token>
 
 # The whole script is one { ... exit; } block, so bash reads all of it before it runs any of it:
 # a git pull that rewrites this file while a long job runs cannot change what this run does.
@@ -68,41 +68,41 @@ set -euo pipefail
 
 if [[ "${1:-}" == --addr ]]; then
   [[ "${2:-}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "usage: $0 --addr <server-ipv4> <job> [args...]"; exit 2; }
-  LNA_ADDR="$2"; shift 2
+  LSK_ADDR="$2"; shift 2
 fi
 
-# This script is usually a symlink into the clone: find the clone, then its lna.local.conf.
+# This script is usually a symlink into the clone: find the clone, then its lsk.local.conf.
 SELF="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
-LNA_CONF="${LNA_CONF:-$(dirname "$(dirname "$SELF")")/lna.local.conf}"
-conf_get() {   # KEY -> its value in lna.local.conf (KEY=VALUE lines, never executed, the key in any case), or empty
-  [[ -f "$LNA_CONF" ]] || return 0
+LSK_CONF="${LSK_CONF:-$(dirname "$(dirname "$SELF")")/lsk.local.conf}"
+conf_get() {   # KEY -> its value in lsk.local.conf (KEY=VALUE lines, never executed, the key in any case), or empty
+  [[ -f "$LSK_CONF" ]] || return 0
   awk -v k="$1" '{ i = index($0, "="); if (i < 2) next; key = substr($0, 1, i - 1); gsub(/[ \t]/, "", key)
                    if (toupper(key) == toupper(k)) { v = substr($0, i + 1); gsub(/^[ \t]+|[ \t]+$/, "", v) } }
-                 END { print v }' "$LNA_CONF"
+                 END { print v }' "$LSK_CONF"
 }
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }   # switches take 1/0 or on/off, in any case
-SERVER_NAME="${LNA_SERVER_NAME:-$(conf_get LNA_SERVER_NAME)}"
-ALIAS="${LNA_ALIAS:-$(conf_get LNA_ALIAS)}";     ALIAS="${ALIAS:-${SERVER_NAME:+$SERVER_NAME-lna}}"
-MDNS="${LNA_MDNS:-$(conf_get LNA_MDNS)}";        MDNS="${MDNS:-${SERVER_NAME:+$SERVER_NAME.local}}"
-USERN="${LNA_USER:-$(conf_get LNA_USER)}"
-KEY="${LNA_SSH_KEY:-$(conf_get LNA_SSH_KEY)}";   KEY="${KEY:-${SERVER_NAME:+$HOME/.ssh/lna_$SERVER_NAME}}"
+SERVER_NAME="${LSK_SERVER_NAME:-$(conf_get LSK_SERVER_NAME)}"
+ALIAS="${LSK_ALIAS:-$(conf_get LSK_ALIAS)}";     ALIAS="${ALIAS:-${SERVER_NAME:+$SERVER_NAME-lsk}}"
+MDNS="${LSK_MDNS:-$(conf_get LSK_MDNS)}";        MDNS="${MDNS:-${SERVER_NAME:+$SERVER_NAME.local}}"
+USERN="${LSK_USER:-$(conf_get LSK_USER)}"
+KEY="${LSK_SSH_KEY:-$(conf_get LSK_SSH_KEY)}";   KEY="${KEY:-${SERVER_NAME:+$HOME/.ssh/lsk_$SERVER_NAME}}"
 [[ "$KEY" == "~/"* ]] && KEY="$HOME/${KEY#"~/"}"
-CACHE="$HOME/.cache/lna/$ALIAS.addr"
-OUT_ROOT="${LNA_OUT:-$(conf_get LNA_OUT)}"; [[ "$OUT_ROOT" == "~/"* ]] && OUT_ROOT="$HOME/${OUT_ROOT#"~/"}"
+CACHE="$HOME/.cache/lsk/$ALIAS.addr"
+OUT_ROOT="${LSK_OUT:-$(conf_get LSK_OUT)}"; [[ "$OUT_ROOT" == "~/"* ]] && OUT_ROOT="$HOME/${OUT_ROOT#"~/"}"
 KNOWN="$HOME/.ssh/known_hosts"
-NOSTREAM="$HOME/.cache/lna/$ALIAS.nostream"     # this SERVER refused the word "stream" (a SERVER from before)
+NOSTREAM="$HOME/.cache/lsk/$ALIAS.nostream"     # this SERVER refused the word "stream" (a SERVER from before)
 # Short requests (queries, quick device actions) share one SSH connection, kept 60 s after the last one:
-# about 0.1 s each instead of a new handshake. LNA_SSH_REUSE=0 (or off) turns it off. The socket is in a 0700 folder.
-REUSE="$(lower "${LNA_SSH_REUSE:-$(conf_get LNA_SSH_REUSE)}")"; case "$REUSE" in 0|off) REUSE=0;; *) REUSE=1;; esac
-CM_DIR="$HOME/.cache/lna/cm"
+# about 0.1 s each instead of a new handshake. LSK_SSH_REUSE=0 (or off) turns it off. The socket is in a 0700 folder.
+REUSE="$(lower "${LSK_SSH_REUSE:-$(conf_get LSK_SSH_REUSE)}")"; case "$REUSE" in 0|off) REUSE=0;; *) REUSE=1;; esac
+CM_DIR="$HOME/.cache/lsk/cm"
 
-log() { printf 'lna-client: %s\n' "$*" >&2; }
+log() { printf 'lsk-client: %s\n' "$*" >&2; }
 
 # ---- words answered on this CLIENT alone, before any SERVER is looked for ------------------------------
-SKILL_MD="$(dirname "$(dirname "$SELF")")/client/skills/lna-android-remote/SKILL.md"
+SKILL_MD="$(dirname "$(dirname "$SELF")")/client/skills/lsk-android-remote/SKILL.md"
 usage() {   # this script's header: every command, the settings, the exit codes
   awk 'NR > 3 && /^#/ { sub(/^# ?/, ""); print; next } NR > 3 { exit }' "$SELF"
-  echo; echo "The SERVER's jobs in detail: lna-client.sh help (its last line names the commit the SERVER runs)."
+  echo; echo "The SERVER's jobs in detail: lsk-client.sh help (its last line names the commit the SERVER runs)."
 }
 skill_hook() {   # the hook command in the skill's frontmatter (YAML, single-quoted), or empty
   awk '/^---$/ { n++; next } n == 1 && /^ *command: / { sub(/^ *command: */, ""); print; exit }' "$SKILL_MD" \
@@ -118,9 +118,9 @@ case "${1:-}" in
     cmd="$(skill_hook)"
     [[ -n "$cmd" ]] || { echo "the skill has no hook command ($SKILL_MD)"; exit 1; }
     echo "the skill's hook (PreToolUse, matcher Bash, once a session): $cmd"
-    w="$(command -v lna-client.sh || true)"
-    if [[ -z "$w" ]]; then echo "lna-client.sh is not on PATH: the hook finds nothing to run (client/install.sh links it)"
-    else echo "lna-client.sh on PATH: $w$([[ "$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$w")" == "$SELF" ]] \
+    w="$(command -v lsk-client.sh || true)"
+    if [[ -z "$w" ]]; then echo "lsk-client.sh is not on PATH: the hook finds nothing to run (client/install.sh links it)"
+    else echo "lsk-client.sh on PATH: $w$([[ "$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$w")" == "$SELF" ]] \
            || echo " (another copy than this one: $SELF)")"; fi
     echo "running it as Claude Code would ..."
     out="$(printf '%s' '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"true"}}' | sh -c "$cmd")" \
@@ -175,7 +175,7 @@ scan() {         # print hosts with port 22 open on the local /24s
 
 find_server() {
   local c known
-  known=("${LNA_ADDR:-}" "$(cat "$CACHE" 2>/dev/null || true)")
+  known=("${LSK_ADDR:-}" "$(cat "$CACHE" 2>/dev/null || true)")
   for c in "${known[@]}" "$(resolve4 "$MDNS")"; do
     [[ -n "$c" ]] && key_matches "$c" && { echo "$c"; return 0; }
   done
@@ -191,12 +191,12 @@ find_server() {
 }
 
 # ---- HTTP transport (opt-in) -------------------------------------------------
-if [[ "${LNA_TRANSPORT:-ssh}" == http ]]; then
+if [[ "${LSK_TRANSPORT:-ssh}" == http ]]; then
   job="${1:?usage: $0 <job> [args...]}"; shift
-  SERVER="${LNA_SERVER:?set LNA_SERVER=http://<ip>:8765}"
+  SERVER="${LSK_SERVER:?set LSK_SERVER=http://<ip>:8765}"
   if [[ "$job" == ping ]]; then exec curl -sS --max-time 10 "$SERVER/ping"; fi
-  TOKEN="${LNA_TOKEN:-$(cat "$HOME/.config/lna/token" 2>/dev/null || true)}"
-  [[ -n "$TOKEN" ]] || { echo "no token: set LNA_TOKEN or ~/.config/lna/token"; exit 2; }
+  TOKEN="${LSK_TOKEN:-$(cat "$HOME/.config/lsk/token" 2>/dev/null || true)}"
+  [[ -n "$TOKEN" ]] || { echo "no token: set LSK_TOKEN or ~/.config/lsk/token"; exit 2; }
   body=$(python3 -I -c 'import json,sys; print(json.dumps({"job":sys.argv[1],"args":sys.argv[2:]}))' "$job" "$@")
   exec curl -sS -N --max-time 7200 -H "Authorization: Bearer $TOKEN" \
     -H 'Content-Type: application/json' --data-binary "$body" "$SERVER/job"
@@ -204,7 +204,7 @@ fi
 
 # ---- SSH transport (default) -------------------------------------------------
 [[ -n "$ALIAS" && -n "$USERN" ]] || {
-  echo "no server set up for this laptop (no LNA_SERVER_NAME/LNA_USER in $LNA_CONF): run client/install.sh"; exit 3; }
+  echo "no server set up for this laptop (no LSK_SERVER_NAME/LSK_USER in $LSK_CONF): run client/install.sh"; exit 3; }
 PINNED="$(pinned_key)"
 [[ -n "$PINNED" ]] || { echo "no pinned host key for '$ALIAS' in ~/.ssh/known_hosts: run client/install.sh"; exit 3; }
 
@@ -220,14 +220,14 @@ mux_alive() {      # addr -> 0 if a shared connection to it is open (the SERVER'
   [[ -n "$1" ]] && (( ${#MUX_OPTS[@]} )) && ssh "${SSH_OPTS[@]}" "${MUX_OPTS[@]}" -O check "$USERN@$1" >/dev/null 2>&1
 }
 c="$(cat "$CACHE" 2>/dev/null || true)"
-if [[ -z "${LNA_ADDR:-}" ]] && mux_alive "$c"; then
+if [[ -z "${LSK_ADDR:-}" ]] && mux_alive "$c"; then
   ADDR="$c"
 else
   NOT_FOUND="REFUSE server '$ALIAS' not found on the local network (is it on, and on this network?)"
   # update goes on without it: this CLIENT's own clone is updated all the same
   ADDR="$(find_server)" || { [[ "${1:-}" == update ]] || { echo "$NOT_FOUND"; exit 3; }; ADDR=""; }
 fi
-[[ -n "${LNA_NO_CACHE:-}" ]] || { mkdir -p "$(dirname "$CACHE")"; printf '%s\n' "$ADDR" >"$CACHE"; }
+[[ -n "${LSK_NO_CACHE:-}" ]] || { mkdir -p "$(dirname "$CACHE")"; printf '%s\n' "$ADDR" >"$CACHE"; }
 SSH_CMD="ssh $(printf '%q ' "${SSH_OPTS[@]}")"
 REMOTE="$USERN@$ADDR"
 
@@ -237,7 +237,7 @@ check_words() {
     [[ "$w" =~ ^[A-Za-z0-9._:=,/@+*#$%-]{1,256}$ ]] || { echo "bad word: $w (letters, digits and ._:=,/@+*#\$%- only)"; exit 2; }
   done
 }
-# Queries only read on the SERVER (lna-server.py's is_query): one that never got through is sent again.
+# Queries only read on the SERVER (lsk-server.py's is_query): one that never got through is sent again.
 is_query() {
   [[ "$1" =~ ^(ping|help|status|projects|jobs|log|events)$ ]] ||
     [[ "$1" == avd && "${2:-}" =~ ^(list|images|log)$ ]] || [[ "$1" == sdk && "${2:-}" == list ]]
@@ -252,12 +252,12 @@ reconnect() {      # find the SERVER again after a dropped connection; a shared 
   (( ${#MUX_OPTS[@]} )) && ssh "${SSH_OPTS[@]}" "${MUX_OPTS[@]}" -O exit "$REMOTE" >/dev/null 2>&1
   a="$(find_server)" || return 1
   ADDR="$a"; REMOTE="$USERN@$ADDR"
-  [[ -n "${LNA_NO_CACHE:-}" ]] || printf '%s\n' "$ADDR" >"$CACHE"
+  [[ -n "${LSK_NO_CACHE:-}" ]] || printf '%s\n' "$ADDR" >"$CACHE"
 }
 
 refresh_addr() {   # a resume (in a job's own subshell) may have found the SERVER at a new address: use it
   local a
-  [[ -n "${LNA_NO_CACHE:-}" ]] && return 0
+  [[ -n "${LSK_NO_CACHE:-}" ]] && return 0
   a="$(cat "$CACHE" 2>/dev/null || true)"
   [[ -n "$a" && "$a" != "$ADDR" ]] && { ADDR="$a"; REMOTE="$USERN@$ADDR"; }
   return 0
@@ -289,12 +289,12 @@ end_fragment() {   # <raw-file> <stream-id>: drop an END line the link cut short
 }
 
 stream_job() {   # <raw-file> <job words...>: the job's whole answer on stdout. A command's answer starts with
-                 # "STREAM <id>" and ends with "END <id> exit=<n>" (lna-server.py). When the connection drops
+                 # "STREAM <id>" and ends with "END <id> exit=<n>" (lsk-server.py). When the connection drops
                  # before END, the SERVER is found again and the rest asked for from the bytes already here
-                 # (events <id> from=<n>), for up to LNA_RESUME_MIN minutes (30). A command is never sent
+                 # (events <id> from=<n>), for up to LSK_RESUME_MIN minutes (30). A command is never sent
                  # twice; a query that never got through is, up to 3 times. Returns ssh's last exit code,
                  # 0 once a command's answer is complete.
-  local raw="$1" rc sid n tries=0 nap="${LNA_RESUME_NAP:-5}" t0=$SECONDS limit=$(( ${LNA_RESUME_MIN:-30} * 60 ))
+  local raw="$1" rc sid n tries=0 nap="${LSK_RESUME_NAP:-5}" t0=$SECONDS limit=$(( ${LSK_RESUME_MIN:-30} * 60 ))
   local mux=() pre=(stream)
   shift
   short_request "$@" && mux=(${MUX_OPTS[@]+"${MUX_OPTS[@]}"})
@@ -324,7 +324,7 @@ stream_job() {   # <raw-file> <job words...>: the job's whole answer on stdout. 
       ssh "${SSH_OPTS[@]}" -T "$REMOTE" "$@" | tee "$raw"; rc=${PIPESTATUS[0]}
     done
     if (( rc == 255 )) && [[ ! -s "$raw" ]] && ! is_query "$@"; then
-      log "no answer: the command may or may not have reached $ALIAS; lna-client.sh jobs shows what runs there"
+      log "no answer: the command may or may not have reached $ALIAS; lsk-client.sh jobs shows what runs there"
     fi
     return "$rc"
   fi
@@ -332,7 +332,7 @@ stream_job() {   # <raw-file> <job words...>: the job's whole answer on stdout. 
     end_fragment "$raw" "$sid"
     n="$(wc -c <"$raw" | tr -d ' ')"
     if (( SECONDS - t0 > limit )); then
-      log "lost the answer of $sid for ${LNA_RESUME_MIN:-30} min; it may still run on $ALIAS. The rest: lna-client.sh events $sid from=$n"
+      log "lost the answer of $sid for ${LSK_RESUME_MIN:-30} min; it may still run on $ALIAS. The rest: lsk-client.sh events $sid from=$n"
       return 255
     fi
     log "connection lost (exit $rc) at byte $n of $sid; resuming ..."
@@ -349,8 +349,8 @@ stream_job() {   # <raw-file> <job words...>: the job's whole answer on stdout. 
 # The last "RESULT <id> pass|fail|aborted ..." line decides ("aborted refused: ..." counts as 2).
 # Quick device actions and sdk install have no job id: "RESULT device <action> pass|fail exit=<n>",
 # "RESULT sdk install <package> pass|fail"; they decide the same way.
-# Without one, a REFUSE as the final line gives 2, an "ERROR lna-job ..." line (a crash, logged with its
-# traceback in the SERVER's ~/lna/logs/errors.log) gives 1. Build logs share the stream, so a REFUSE or
+# Without one, a REFUSE as the final line gives 2, an "ERROR lsk-job ..." line (a crash, logged with its
+# traceback in the SERVER's ~/lsk/logs/errors.log) gives 1. Build logs share the stream, so a REFUSE or
 # RESULT word inside them counts only in these exact positions. Output is passed on unchanged, but for the
 # "STREAM <id>" and "END <id> exit=<n>" lines that frame a resumable answer.
 RESULT_RE='^RESULT [0-9]+-[0-9]+-[a-z-]+-[0-9]+ (pass|fail|aborted)( |$)'
@@ -371,10 +371,10 @@ job() {
     !replay && $0 ~ re  { verdict($3, $4) }
     !replay && $0 ~ dre { verdict($4, "") }
     !replay && $0 ~ sre { verdict($5, "") }
-    END { if (!have) r = (last ~ /^REFUSE /) ? 2 : ((last ~ /^ERROR lna-job /) ? 1 : 0); print r > st
+    END { if (!have) r = (last ~ /^REFUSE /) ? 2 : ((last ~ /^ERROR lsk-job /) ? 1 : 0); print r > st
           if (last ~ /^REFUSE malformed request\. jobs: / && index(" " substr(last, 33) " ", " " verb " ") == 0)
-            print "lna-client: the SERVER does not know \"" verb "\": it may run older lna code than this CLIENT; " \
-                  "lna-client.sh update brings both to what is pushed" > "/dev/stderr" }'
+            print "lsk-client: the SERVER does not know \"" verb "\": it may run older Lanstoke code than this CLIENT; " \
+                  "lsk-client.sh update brings both to what is pushed" > "/dev/stderr" }'
   rc=${PIPESTATUS[0]}
   (( had_e )) && set -e
   rm -f "$raw" "$raw.old"; refresh_addr
@@ -387,16 +387,24 @@ job() {
 # Files never sent to the server (its own build dirs are kept => incremental builds).
 EXCLUDES=(--exclude=build/ --exclude=.gradle/ --exclude=.kotlin/ --exclude=.idea/ --exclude=.cxx/
           --exclude=.externalNativeBuild/ --exclude=captures/ --exclude=local.properties
-          --exclude='*.iml' --exclude=.DS_Store --exclude=.lna/ --exclude=_out/)
-case "$(lower "${LNA_PUSH_GIT:-0}")" in 1|on) ;; *) EXCLUDES+=(--exclude=.git/);; esac
+          --exclude='*.iml' --exclude=.DS_Store --exclude=.lsk/ --exclude=_out/)
+case "$(lower "${LSK_PUSH_GIT:-0}")" in 1|on) ;; *) EXCLUDES+=(--exclude=.git/);; esac
 
 push() {   # push <local-dir> [project]
   local dir="${1:?usage: push <local-project-dir> [project-name]}" name="${2:-}"
   [[ -f "$dir/gradlew" ]] || { echo "not a Gradle project (no gradlew): $dir"; exit 2; }
   [[ -n "$name" ]] || name="$(basename "$(cd "$dir" && pwd)")"
   [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || { echo "bad project name: $name"; exit 2; }
+  # A project set up before the rename (when Lanstoke was lna) keeps what never goes to the SERVER in .lnaignore:
+  # it is not read any more, so nothing is sent until it has its new name (else its secrets would go up).
+  if [[ -e "$dir/.lnaignore" || -e "$dir/.lna" ]]; then
+    echo "REFUSE nothing sent: $dir has .lnaignore or .lna/ (their names from before the rename to Lanstoke)," \
+         "which this CLIENT no longer reads. Rename them: mv .lnaignore .lskignore; mv .lna .lsk; and list .lsk/ in" \
+         "the project's .gitignore (or .git/info/exclude) where .lna/ is listed"
+    exit 2
+  fi
   local extra=()
-  [[ -f "$dir/.lnaignore" ]] && extra+=(--exclude-from="$dir/.lnaignore")
+  [[ -f "$dir/.lskignore" ]] && extra+=(--exclude-from="$dir/.lskignore")
   log "push $dir -> $ALIAS:$name"
   rsync -az --delete --stats "${EXCLUDES[@]}" "${extra[@]}" -e "$SSH_CMD" "$dir/" "$REMOTE:$name/" \
     | grep -E '^(Number of regular files transferred|Total transferred file size|Total bytes sent)' >&2
@@ -425,7 +433,7 @@ local_out() {      # <local-dir> <job-id> -> where that job's results go on this
     [[ -n "$proj" ]] || proj="$(basename "$( (cd "$1" 2>/dev/null && pwd) || printf '%s' "$1")")"
     printf '%s/%s/%s' "$OUT_ROOT" "$proj" "$2"
   else
-    printf '%s/.lna/out/%s' "$1" "$2"
+    printf '%s/.lsk/out/%s' "$1" "$2"
   fi
 }
 
@@ -479,7 +487,7 @@ update_clone() {   # [1: look only] sets CLIENT_AT, CLIENT_MOVED, CLIENT_AHEAD
     echo "CLIENT: $CLONE is at $CLIENT_AT, $behind commit(s) behind $up$(
       if [[ -n "$dirty" ]]; then echo ": it has local changes, so update would leave it"
       elif [[ "$ahead" != 0 ]]; then echo ": it has $ahead commit(s) of its own, so update would leave it"
-      else echo ": lna-client.sh update takes them"; fi)"
+      else echo ": lsk-client.sh update takes them"; fi)"
     return 0
   fi
   if [[ -n "$dirty" ]]; then
@@ -505,33 +513,33 @@ update_all() {     # [--hook | --check]
   update_clone "$look" > "$note"
   (( hook )) || cat "$note"
   if [[ -z "$ADDR" ]]; then echo "$NOT_FOUND" > "$srv"; rc=3
-  elif (( look )); then              # its commit, when lna-server started, whether it takes update from CLIENTs
-    set +e; { job status 2>&1 | grep -E '^(update from CLIENTs|lna-server:)'; job help 2>&1 | tail -1; } > "$srv"; set -e
+  elif (( look )); then              # its commit, when lsk-server started, whether it takes update from CLIENTs
+    set +e; { job status 2>&1 | grep -E '^(update from CLIENTs|lsk-server:)'; job help 2>&1 | tail -1; } > "$srv"; set -e
   else set +e; job update > "$srv" 2>&1; rc=$?; set -e; fi
   if (( look )); then sed 's/^/SERVER: /' "$srv"; elif (( ! hook )); then cat "$srv"; fi
   grep -q '^updated ' "$srv" && moved=1
-  at="$( { grep -oE '^lna-server commit [0-9a-f]+' "$srv" || true; } | tail -1 | cut -d' ' -f3)"
+  at="$( { grep -oE '^lsk-server commit [0-9a-f]+' "$srv" || true; } | tail -1 | cut -d' ' -f3)"
   if [[ -z "$at" ]] && (( rc < 3 )); then     # refused: what it runs now (unreachable: no second search)
-    at="$( { job help 2>/dev/null | grep -oE '^lna-server commit [0-9a-f]+' || true; } | tail -1 | cut -d' ' -f3)"
+    at="$( { job help 2>/dev/null | grep -oE '^lsk-server commit [0-9a-f]+' || true; } | tail -1 | cut -d' ' -f3)"
   fi
   if grep -q '^REFUSE malformed request\. jobs: ' "$srv" && ! grep -qE '^REFUSE malformed request\. jobs: (.* )?update( |$)' "$srv"; then
-    echo "REFUSE its lna does not know update yet: its user runs server/install.sh update there once" > "$srv"
+    echo "REFUSE its Lanstoke does not know update yet: its user runs server/install.sh update there once" > "$srv"
   fi
   {
     if (( hook )); then
       cat "$note"
-      { grep -E '^(updated|REFUSE|DOWN|ERROR|lna-server restarts|the installer|running boxes)' "$srv" || true; } | sed 's/^/SERVER: /'
+      { grep -E '^(updated|REFUSE|DOWN|ERROR|lsk-server restarts|the installer|running boxes)' "$srv" || true; } | sed 's/^/SERVER: /'
     fi
     if [[ -z "$at" ]]; then echo "SERVER: no answer about its commit$( (( rc < 3 )) || echo " (not reached: exit $rc)")"
     elif [[ "$at" == "$CLIENT_AT" ]]; then echo "CLIENT and SERVER both run $at"
-    else echo "SERVER runs $at, this CLIENT $CLIENT_AT$( (( CLIENT_AHEAD == 0 )) || echo ": this CLIENT has commits not pushed yet (pushing is the user's; then lna-client.sh update)")"
+    else echo "SERVER runs $at, this CLIENT $CLIENT_AT$( (( CLIENT_AHEAD == 0 )) || echo ": this CLIENT has commits not pushed yet (pushing is the user's; then lsk-client.sh update)")"
     fi
   } > "$note.sum"
   if (( hook )); then
     if (( CLIENT_MOVED || moved )) || ! grep -q '^CLIENT and SERVER both run' "$note.sum"; then
       python3 -I -c 'import json, sys
 print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext":
-    "lna update (the lna-android-remote skill, once a session: this CLIENT and its SERVER, to what is pushed):\n"
+    "Lanstoke update (the lsk-android-remote skill, once a session: this CLIENT and its SERVER, to what is pushed):\n"
     + sys.stdin.read()}}))' < "$note.sum"
     fi
     rc=0
@@ -548,10 +556,10 @@ case "${1:-}" in
   pull)  shift; pull "$@";;
   build) # build <local-dir> <gradle tasks/flags...>   = push + gradle + pull results
          shift; d="${1:?usage: build <local-dir> <gradle tasks/flags...>}"; shift
-         push "$d" "${LNA_PROJECT:-}"; run_and_pull "$d" gradle "$PUSHED" "$@";;
+         push "$d" "${LSK_PROJECT:-}"; run_and_pull "$d" gradle "$PUSHED" "$@";;
   itest) # itest <local-dir> <avd> [gradle tasks/flags...]  = push + test on avd + pull results
          shift; d="${1:?usage: itest <local-dir> <avd> [tasks/flags...]}"; avd="${2:?usage: itest <local-dir> <avd>}"; shift 2
-         push "$d" "${LNA_PROJECT:-}"; run_and_pull "$d" test "$PUSHED" "$avd" "$@";;
+         push "$d" "${LSK_PROJECT:-}"; run_and_pull "$d" test "$PUSHED" "$avd" "$@";;
   run)   # run <local-dir> <job words...>  = any job (device ... instrument/logcat/pull, log ...) + pull its _out/<id>
          shift; d="${1:?usage: run <local-dir> <job words...>}"; shift
          [[ $# -ge 1 ]] || { echo "usage: run <local-dir> <job words...>"; exit 2; }

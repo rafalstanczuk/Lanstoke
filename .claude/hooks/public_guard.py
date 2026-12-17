@@ -111,7 +111,7 @@ def derived_words():
         if h.lower() in PUBLIC_HOSTS:
             return
         add(h, src, 3)
-        for part in re.split(r"[-._]", h):                # box-lna, box.local: the parts name the host too
+        for part in re.split(r"[-._]", h):                # box-lsk, box.local: the parts name the host too
             if not part.isdigit():
                 add(part, src, 4)
 

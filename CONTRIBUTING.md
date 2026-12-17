@@ -8,7 +8,7 @@ so the design can be agreed before the work.
 - **LAN only.** Nothing listens on the network besides `sshd`; the job server stays on 127.0.0.1.
   No relays or cloud services.
 - **Jobs are words, never shell text.** Every word passes the fixed character set in
-  `lna-ssh-gate` and `lna-server.py`, then the job's own rule in `lna-job`. No `shell=True`, no
+  `lsk-ssh-gate` and `lsk-server.py`, then the job's own rule in `lsk-job`. No `shell=True`, no
   host paths from a CLIENT. A change that widens what a job accepts needs its reason in the pull
   request (see [SECURITY.md](SECURITY.md)).
 - **A CLIENT key is accepted only by a person at the SERVER** (a `y` typed at its terminal). No
@@ -23,11 +23,11 @@ so the design can be agreed before the work.
   `set -euo pipefail`; the tests use `set -u`, so one failed check doesn't stop the rest.
 - A new source file starts with the two lines every file has:
   `SPDX-License-Identifier: Apache-2.0` and the copyright line.
-- Where a new capability goes on the SERVER: `.claude/skills/lna-server/SKILL.md`. A job a CLIENT
-  can run is listed in `server/README.md`, in `lna-job`'s help and in the CLIENT skill
-  (`client/skills/lna-android-remote/SKILL.md`); the smoke test fails while the skill lacks one
+- Where a new capability goes on the SERVER: `.claude/skills/lsk-server/SKILL.md`. A job a CLIENT
+  can run is listed in `server/README.md`, in `lsk-job`'s help and in the CLIENT skill
+  (`client/skills/lsk-android-remote/SKILL.md`); the smoke test fails while the skill lacks one
   (`server/tests/skill-coverage.py`).
-- Never commit a private key, a token, `lna.local.conf` or anything in `keys/` but its README: those
+- Never commit a private key, a token, `lsk.local.conf` or anything in `keys/` but its README: those
   files name the machines of whoever runs the installer.
 
 ## Tests
@@ -35,8 +35,8 @@ so the design can be agreed before the work.
 Run all three; none needs a network, an Android SDK or root:
 
 ```
-bash server/tests/smoke-fake-sdk.sh    # lna-job against a fake adb and emulator
-bash client/tests/client-test.sh       # lna-client.sh against a fake ssh
+bash server/tests/smoke-fake-sdk.sh    # lsk-job against a fake adb and emulator
+bash client/tests/client-test.sh       # lsk-client.sh against a fake ssh
 bash lib/tests/install-test.sh         # the installers, in a fake home with stub sudo and ssh
 ```
 

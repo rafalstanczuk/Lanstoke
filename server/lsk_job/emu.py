@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """Emulators: the AVDs here, their state, start and stop (cold, -read-only), the peer's own."""
 import json
 import os
@@ -35,12 +35,12 @@ def emu_state(avd):
         except FileNotFoundError:
             return None                 # another job saw it go first, and wrote why
         last = last_stop(avd)
-        if not last or last.get("time", 0) < d.get("started", 0):     # no stop from lna: it ended by itself
+        if not last or last.get("time", 0) < d.get("started", 0):     # no stop from Lanstoke: it ended by itself
             why = exited_why(avd, d)
             note_stop(avd, d, why)
             settings.elog("AVD", f"avd {avd} ({d.get('serial')}, {d.get('peer')}) {why}")
         if d.get("adb"):
-            clear_run_dir(avd)          # its namespace is gone: lna-emud's folder (read-only) with it
+            clear_run_dir(avd)          # its namespace is gone: lsk-emud's folder (read-only) with it
         return None
 
 
@@ -53,7 +53,7 @@ def stops_dir():
 
 
 def note_stop(avd, d, why):
-    """Write why an AVD of lna stops, before it goes (tmp + rename); a later refusal for it quotes this."""
+    """Write why an AVD of Lanstoke stops, before it goes (tmp + rename); a later refusal for it quotes this."""
     rec = {"avd": avd, "serial": d.get("serial"), "peer": d.get("peer"), "started": d.get("started"),
            "time": time.time(), "why": why}
     tmp = stops_dir() / f".{avd}.{os.getpid()}.tmp"
@@ -80,15 +80,15 @@ def stop_text(r):
 
 
 def who_stops():
-    """Who asks lna-job to stop an AVD: a CLIENT (its key's name), the SERVER's user, or lna itself."""
-    return {"local": f"{settings.HOST}'s user", "_system": "lna"}.get(settings.PEER, f"CLIENT {settings.PEER}")
+    """Who asks lsk-job to stop an AVD: a CLIENT (its key's name), the SERVER's user, or Lanstoke itself."""
+    return {"local": f"{settings.HOST}'s user", "_system": "lsk"}.get(settings.PEER, f"CLIENT {settings.PEER}")
 
 
-EXIT_LINE = re.compile(r"lna-emud: the emulator exited (-?[0-9]+)")
+EXIT_LINE = re.compile(r"lsk-emud: the emulator exited (-?[0-9]+)")
 
 
 def exited_why(avd, d):
-    """Why an emulator lna started ended with no stop from lna: its exit code (lna-emud's line, for an AVD of its
+    """Why an emulator Lanstoke started ended with no stop from Lanstoke: its exit code (lsk-emud's line, for an AVD of its
     own network) and its last ERROR and FATAL lines since this start."""
     text = ""
     try:
@@ -105,7 +105,7 @@ def exited_why(avd, d):
         m = re.match(r"^\s*(?:ERROR|FATAL)\s*\|\s*(.+)$", line)
         if m and m.group(1).strip() not in errs:
             errs.append(m.group(1).strip())
-    return ("the emulator exited without a stop from lna (no avd stop, idle stop or refusal)"
+    return ("the emulator exited without a stop from Lanstoke (no avd stop, idle stop or refusal)"
             + (f", exit code {code[-1]}" if code else ", exit code not known")
             + (f"; its last errors: {'; '.join(errs[-3:])[-300:]}" if errs else "")
             + f"; its log: avd log {avd}")
@@ -183,7 +183,7 @@ PROC = Path("/proc")
 
 def avd_emulator_pid(avd):
     """The pid of an emulator process running <avd> on this host, whoever started it (Android Studio, a
-    terminal, lna), or ''. Read from /proc, so it holds without the holders tool."""
+    terminal, Lanstoke), or ''. Read from /proc, so it holds without the holders tool."""
     for p in PROC.iterdir():
         if not p.name.isdigit():
             continue
@@ -199,10 +199,10 @@ def avd_emulator_pid(avd):
 
 
 def ensure_emu_memory(avd=None):
-    """An emulator needs LNA_EMU_MIN_MB available, or its AVD's own RAM + 1 GB when that is more. This
+    """An emulator needs LSK_EMU_MIN_MB available, or its AVD's own RAM + 1 GB when that is more. This
     peer's idle box (warm Gradle + Kotlin daemons) is stopped to make room; a box that is building right
     now is left alone, and the start refused."""
-    need = avds.avd_run_mb(avd) if avd else int(settings.CONF["LNA_EMU_MIN_MB"])
+    need = avds.avd_run_mb(avd) if avd else int(settings.CONF["LSK_EMU_MIN_MB"])
     if host.mem_avail_mb() >= need:
         return
     building = settings.PEER in locks.building_peers()
@@ -222,8 +222,8 @@ AUTH_WAIT_S = 120        # a device "unauthorized" this long never accepts this 
 
 # ----------------------------------------------------------------- an AVD's network of its own (S-3)
 def run_dir(avd):
-    """lna-emud's folder for a running AVD: adb.sock (its own adb server), ctl.sock (its console words),
-    net.sock and dns.sock (lna-netd), ready. Read-only once ready; <dir>.tmp holds the adb server's log."""
+    """lsk-emud's folder for a running AVD: adb.sock (its own adb server), ctl.sock (its console words),
+    net.sock and dns.sock (lsk-netd), ready. Read-only once ready; <dir>.tmp holds the adb server's log."""
     return settings.EMUS / f"{avd}.d"
 
 
@@ -242,12 +242,12 @@ def state_of_serial(serial):
     return None
 
 
-FAIL_LINE = re.compile(r"^(?:(?:ERROR|FATAL)\s*\|\s*(.+)|(bwrap: .+)|(?:\S+ \S+ )?(lna-emud: .+))$")
+FAIL_LINE = re.compile(r"^(?:(?:ERROR|FATAL)\s*\|\s*(.+)|(bwrap: .+)|(?:\S+ \S+ )?(lsk-emud: .+))$")
 
 
 def start_failure(avd, log_from):
     """Why an emulator exited while avd start waited for it, from its log since this start: the emulator's
-    ERROR and FATAL lines, bwrap's and lna-emud's own (BACKLOG L-13), and for a cause lna knows, who fixes
+    ERROR and FATAL lines, bwrap's and lsk-emud's own (BACKLOG L-13), and for a cause Lanstoke knows, who fixes
     it and how. '' when the log says nothing."""
     try:
         with open(settings.LOGS / f"emu-{avd}.log", "rb") as f:
@@ -318,15 +318,15 @@ def locks_text(found):
 
 
 def clear_stale_locks(avd, why):
-    """Remove the emulator's pid locks from an AVD's folder, only while nothing runs that AVD: no lna state, no
+    """Remove the emulator's pid locks from an AVD's folder, only while nothing runs that AVD: no Lanstoke state, no
     emulator process on this host (/proc), no local use. An emulator in a network of its own runs in a PID namespace
     of its own: a lock it could not remove (killed) holds a pid that the next start's namespace may give to another
     process, so the emulator takes the lock for held and gives up. The caller holds the emus lock. Logged in
     logs/avd-changes.log first. Returns (names removed, why nothing was removed)."""
     if emu_state(avd):
-        return [], "lna runs that AVD"
+        return [], "Lanstoke runs that AVD"
     if pid := avd_emulator_pid(avd):
-        return [], f"an emulator runs that AVD outside lna (pid {pid}): its lock is not stale"
+        return [], f"an emulator runs that AVD outside Lanstoke (pid {pid}): its lock is not stale"
     try:
         if who := locks.local_user(f"avd:{avd}"):
             return [], f"that AVD is in local use: {who}"
@@ -354,7 +354,7 @@ def clear_stale_locks(avd, why):
 
 
 def lock_refusal(avd, msg, tried):
-    """The refusal for an AVD whose emulator found its lock held: what lna saw, and who can go further."""
+    """The refusal for an AVD whose emulator found its lock held: what Lanstoke saw, and who can go further."""
     left = avd_pid_locks(avd)
     return (f"{msg}. The emulator found a lock in that AVD's folder held (L-14): {tried}"
             + (f"; its lock files now: {locks_text(left)}" if left else "")
@@ -363,7 +363,7 @@ def lock_refusal(avd, msg, tried):
 
 
 def own_ready(d):
-    """An AVD's own adb socket may be used: lna-emud wrote ready and made the folder read-only. Before that, or
+    """An AVD's own adb socket may be used: lsk-emud wrote ready and made the folder read-only. Before that, or
     once the server is gone and the folder writable, an adb client would start a server of its own on that path,
     outside the namespace, and that one would see every device of this host."""
     sock = Path(d["adb"])
@@ -375,14 +375,14 @@ def own_ready(d):
 
 
 def adb_argv(serial, *a):
-    """adb for one of lna's emulators: its own adb server when it runs in a network of its own, else this
-    host's (one started before LNA_NETWORK=own). Refused when no AVD of lna runs as that serial any more:
+    """adb for one of Lanstoke's emulators: its own adb server when it runs in a network of its own, else this
+    host's (one started before LSK_NETWORK=own). Refused when no AVD of Lanstoke runs as that serial any more:
     an AVD of its own network leaves its port free on this host, where another emulator (the SERVER user's)
     may take the same serial. Refused too while its own server is not ready (see own_ready)."""
     d = state_of_serial(serial)
     if not d:
         last = last_stop(serial=serial)
-        raise jobio.Refuse(f"no AVD of lna runs as {serial} (any more): "
+        raise jobio.Refuse(f"no AVD of Lanstoke runs as {serial} (any more): "
                            + (f"{stop_text(last)}; avd start {last['avd']} again" if last else "it stopped; avd start it again"))
     if d.get("adb"):
         if not own_ready(d):
@@ -393,12 +393,12 @@ def adb_argv(serial, *a):
 
 
 def console(serial, word):
-    """A console word (kill, finger touch N, finger remove): through lna-emud's ctl.sock for an AVD in a network
+    """A console word (kill, finger touch N, finger remove): through lsk-emud's ctl.sock for an AVD in a network
     of its own (adb emu reaches the console from the client's side, which cannot get in), else adb emu.
     Returns (rc, reply)."""
     d = state_of_serial(serial)
     if not d:
-        return 1, f"KO: no AVD of lna runs as {serial}"
+        return 1, f"KO: no AVD of Lanstoke runs as {serial}"
     if d.get("ctl"):
         try:
             with socket.socket(socket.AF_UNIX) as s:
@@ -450,14 +450,14 @@ def emu_start(avd, quiet=False, gpu=None, change=None):
         with locks.Lock("emus", wait_s=60):
             removed, why_not = clear_stale_locks(avd, "avd start: the emulator found its lock held")
         if not removed:
-            raise jobio.Refuse(lock_refusal(avd, str(e), f"lna removed nothing, since {why_not}")) from None
+            raise jobio.Refuse(lock_refusal(avd, str(e), f"Lanstoke removed nothing, since {why_not}")) from None
         jobio.say(f"avd {avd}: the emulator found a lock that an earlier emulator of it left (it was stopped hard); "
-                  f"nothing runs that AVD, so lna removed {', '.join(removed)} (logged in avd-changes.log) and starts "
+                  f"nothing runs that AVD, so Lanstoke removed {', '.join(removed)} (logged in avd-changes.log) and starts "
                   f"it once more")
         try:
             return start_once(avd, quiet, gpu, change)
         except StaleLock as e2:
-            raise jobio.Refuse(lock_refusal(avd, str(e2), f"lna had removed {', '.join(removed)}, and it still "
+            raise jobio.Refuse(lock_refusal(avd, str(e2), f"Lanstoke had removed {', '.join(removed)}, and it still "
                                                           "did not start")) from None
 
 
@@ -469,7 +469,7 @@ def start_once(avd, quiet=False, gpu=None, change=None):
         raise jobio.Refuse(f"avd {avd} was made for {avds.created_by(avd)} (avd create): only that CLIENT changes it for good")
     if change and avd not in avds.change_list(change):
         raise jobio.Refuse(f"avd {avd} may not be changed by avd {change} from a CLIENT: {settings.HOST}'s user lists the AVDs "
-                     f"that may in {avds.CHANGES[change]} (lna.local.conf)" + ("; none are listed" if not avds.change_list(change) else ""))
+                     f"that may in {avds.CHANGES[change]} (lsk.local.conf)" + ("; none are listed" if not avds.change_list(change) else ""))
     with locks.Lock("emus", wait_s=60):
         d = emu_state(avd)
         if d and d.get("change"):
@@ -488,19 +488,19 @@ def start_once(avd, quiet=False, gpu=None, change=None):
             if not quiet:
                 jobio.say(f"avd {avd} already running as {d['serial']}")
             return d["serial"]
-        who = locks.local_user(f"avd:{avd}")       # lna does not run this AVD, so any use is local
+        who = locks.local_user(f"avd:{avd}")       # Lanstoke does not run this AVD, so any use is local
         if who:
             raise jobio.Refuse(f"busy: {settings.HOST}/avd:{avd} in local use: {who}")
         if change and (pid := avd_emulator_pid(avd)):
-            raise jobio.Refuse(f"busy: {settings.HOST}/avd:{avd} runs outside lna (emulator pid {pid}); an AVD is never changed "
+            raise jobio.Refuse(f"busy: {settings.HOST}/avd:{avd} runs outside Lanstoke (emulator pid {pid}); an AVD is never changed "
                          f"for good under a running emulator")
         running = [r for r in (emu_state(f.stem) for f in settings.EMUS.glob("*.json")) if r]
-        if len(running) >= int(settings.CONF["LNA_MAX_EMUS"]):
-            raise jobio.Refuse(f"busy: {settings.HOST} already runs {len(running)} emulator(s) (max {settings.CONF['LNA_MAX_EMUS']}): "
+        if len(running) >= int(settings.CONF["LSK_MAX_EMUS"]):
+            raise jobio.Refuse(f"busy: {settings.HOST} already runs {len(running)} emulator(s) (max {settings.CONF['LSK_MAX_EMUS']}): "
                          + ", ".join(f"{r['avd']}({r['peer']})" for r in running))
         ensure_emu_memory(avd)
         used = {r["port"] for r in running}
-        # skip ports lna's own emulators use, and any a local emulator listens on (console or adb port)
+        # skip ports Lanstoke's own emulators use, and any a local emulator listens on (console or adb port)
         port = next((p for p in range(5554, 5586, 2)
                      if p not in used and not port_busy(p) and not port_busy(p + 1)), None)
         if port is None:
@@ -526,16 +526,16 @@ def start_once(avd, quiet=False, gpu=None, change=None):
                 + ["-no-snapshot-save", "-no-snapshot-load"] + (["-wipe-data"] if change == "wipe" else []))
         net = {}
         if own:
-            # S-3: a network namespace of its own (lna-emud inside: its own adb server, relays), the guest's
-            # TCP through -http-proxy and its DNS to lna-netd outside: public addresses only, never this host's
+            # S-3: a network namespace of its own (lsk-emud inside: its own adb server, relays), the guest's
+            # TCP through -http-proxy and its DNS to lsk-netd outside: public addresses only, never this host's
             # loopback (10.0.2.2), its adb server or the LAN
             clear_run_dir(avd)
             rd = run_dir(avd)
             rd.mkdir(mode=0o700, parents=True)
-            argv = ["/usr/bin/python3", "-I", str(settings.HERE / "lna-netd"), str(rd / "net.sock"),
+            argv = ["/usr/bin/python3", "-I", str(settings.HERE / "lsk-netd"), str(rd / "net.sock"),
                     str(settings.LOGS / f"net-avd-{avd}.log"), f"avd {avd} ({settings.PEER})", "--dns", str(rd / "dns.sock"),
                     "--", "bwrap", *box.AVD_NS,
-                    "/usr/bin/python3", "-I", str(settings.HERE / "lna-emud"), str(rd), settings.ADB, "--",
+                    "/usr/bin/python3", "-I", str(settings.HERE / "lsk-emud"), str(rd), settings.ADB, "--",
                     *argv, "-http-proxy", box.PROXY_URL, "-dns-server", "127.0.0.53"]
             net = {"net": "own", "adb": str(rd / "adb.sock"), "ctl": str(rd / "ctl.sock")}
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=settings.env_base,
@@ -550,7 +550,7 @@ def start_once(avd, quiet=False, gpu=None, change=None):
         f"booting avd {avd} writable, once, as {serial}: what changes in it now stays ..." if change == "uninstall" else
         f"starting avd {avd} as {serial} (headless, -read-only, cold: its disk images and snapshots stay "
         f"unchanged) ..." + ("" if not own else " In a network of its own: the app reaches public addresses only "
-                             "(through lna's filter), never this host or its LAN."))
+                             "(through Lanstoke's filter), never this host or its LAN."))
     t0, unauth_since = time.time(), None
     while time.time() - t0 < 600:
         if p.poll() is not None:
@@ -558,7 +558,7 @@ def start_once(avd, quiet=False, gpu=None, change=None):
                       f"the emulator exited at avd start (code {p.returncode}); its log: avd log {avd}")
             (settings.EMUS / f"{avd}.json").unlink(missing_ok=True)
             if own:
-                clear_run_dir(avd)          # lna-emud's folder (read-only) with its namespace
+                clear_run_dir(avd)          # lsk-emud's folder (read-only) with its namespace
             why = start_failure(avd, log_from)
             raise (StaleLock if PENDING in why else jobio.Refuse)(
                 f"avd {avd} did not start: the emulator exited (code {p.returncode}){wiped}" + why
@@ -569,7 +569,7 @@ def start_once(avd, quiet=False, gpu=None, change=None):
         if state == "unauthorized":
             unauth_since = unauth_since or time.time()
             if time.time() - unauth_since >= AUTH_WAIT_S:
-                emu_stop(avd, why=f"stopped by lna: it stayed 'device unauthorized' for {AUTH_WAIT_S // 60} min at avd start")
+                emu_stop(avd, why=f"stopped by Lanstoke: it stayed 'device unauthorized' for {AUTH_WAIT_S // 60} min at avd start")
                 if change == "wipe":
                     raise jobio.Refuse(f"avd {avd} stayed 'device unauthorized' for {AUTH_WAIT_S // 60} min{wiped}: not "
                                  f"expected after a wipe; stopped it; details: avd log {avd}")
@@ -593,7 +593,7 @@ def start_once(avd, quiet=False, gpu=None, change=None):
                 pass
         time.sleep(5)
     else:
-        emu_stop(avd, why="stopped by lna: it did not boot in 10 min at avd start")
+        emu_stop(avd, why="stopped by Lanstoke: it did not boot in 10 min at avd start")
         raise jobio.Refuse(f"emulator {avd} did not boot in 10 min{wiped}")
     for k in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
         jobio.run(adb_argv(serial, "shell", "settings", "put", "global", k, "0"))
@@ -622,7 +622,7 @@ def adb_text(serial, *a, timeout=30):
 
 def quiet_setup(serial):
     """In a -read-only boot: the setup app, where the image has it, disabled and stopped for this session (the
-    package list is lna's own, never a CLIENT's word). What was done, as phrases."""
+    package list is Lanstoke's own, never a CLIENT's word). What was done, as phrases."""
     done = []
     for pkg in SETUP_PKGS:
         rc, out = adb_text(serial, "shell", "pm", "path", pkg)
@@ -703,7 +703,7 @@ def emu_stop(avd, by_reaper=False, wait_s=20, why=None):
             time.sleep(1)
         try:
             with locks.Lock("emus", wait_s=60):
-                clear_stale_locks(avd, "lna killed its emulator, which had no time to remove them")
+                clear_stale_locks(avd, "Lanstoke killed its emulator, which had no time to remove them")
         except jobio.Refuse:
             pass
     return "killed" if killed else True
