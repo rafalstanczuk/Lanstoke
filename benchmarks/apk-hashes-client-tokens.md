@@ -1,5 +1,9 @@
 # Benchmark: APK hashes in lna's answers, and what a CLIENT's Claude session spends
 
+> Recorded before the rename to Lanstoke: the commands, paths and keys below carry their names from then
+> (`lna-client.sh` is `lsk-client.sh` now, `LNA_` keys are `LSK_` keys). The harness is
+> `server/tests/bench-client-tokens.sh` under its new names.
+
 Measured 2026-12-15. The change: every answer names the SHA-256 of each APK a build sends back, a test ran
 or `install` put on the AVD (`artifact: … sha256=`, `apk from an earlier job … sha256=`, `tested builds,
 installed on <avd>: …`, `RESULT … sha256=`), and `_out/<job-id>/SHA256SUMS` lists them. The question it

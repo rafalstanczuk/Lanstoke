@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """The one entry and allowlist: HELP and main() map words to jobs; run() reports the end."""
 import os
 import re
@@ -15,9 +15,9 @@ from . import settings, avds, box, devices, emu, gradle, jobio, jobs, locks, ove
 
 HELP = """jobs on this host (plain words only):
   ping | status | help | jobs | log <job-id> [lines] | cancel <job-id>
-  events <stream-id> [from=<byte>]          the rest of a command's answer after a dropped connection (lna-client.sh
-                                            does it by itself; served by lna-server, kept 3 days)
-  projects                                  your pushed projects, when each push ended (lna-client.sh push <dir> <name>)
+  events <stream-id> [from=<byte>]          the rest of a command's answer after a dropped connection (lsk-client.sh
+                                            does it by itself; served by lsk-server, kept 3 days)
+  projects                                  your pushed projects, when each push ended (lsk-client.sh push <dir> <name>)
   gradle <project> <tasks/flags...>         e.g. gradle myapp :app:assembleDebug --offline -Pkey=val --tests a.B*
                                             env=<NAME>=<value>: an environment variable for the build and its JVM
                                             tests (logged like every word: never a secret)
@@ -37,7 +37,7 @@ HELP = """jobs on this host (plain words only):
   avd create <name> <system-image> [device=<profile>] [ram=MB] [heap=MB] [data=MB] [cores=N] [sdcard=MB]
              [keyboard=yes|no]              a new AVD for your tests (reuse one from avd list first: an AVD with the
                                             same image, device and settings is refused). Only where this host's user
-                                            has not turned it off (LNA_AVD_CREATE), within its disk limits;
+                                            has not turned it off (LSK_AVD_CREATE), within its disk limits;
                                             else written down for that user
   avd delete <name>                         delete an AVD you made with avd create (stopped)
   device <avd> install <workspace.apk> [queryable] [replace] | uninstall|clear|stop-app <pkg> | launch <pkg>[/<act>]
@@ -57,13 +57,13 @@ HELP = """jobs on this host (plain words only):
                                             (a build that lacks a platform or build-tools package gets it installed
                                             here and runs once more, unless this host's user turned that off)
   update                                    take what is pushed to the branch this host's clone tracks (git
-                                            fetch, merge --ff-only; lna-server restarts when it changed); only
-                                            where this host's user set LNA_REMOTE_UPDATE=on; refused while a job
-                                            runs (lna-client.sh update: this CLIENT's clone, then this host)
-every job's results: workspace _out/<job-id>/   (lna-client.sh pull _out/<job-id> <dir>)"""
+                                            fetch, merge --ff-only; lsk-server restarts when it changed); only
+                                            where this host's user set LSK_REMOTE_UPDATE=on; refused while a job
+                                            runs (lsk-client.sh update: this CLIENT's clone, then this host)
+every job's results: workspace _out/<job-id>/   (lsk-client.sh pull _out/<job-id> <dir>)"""
 
 
-PROJECT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")      # lna-ssh-gate's project names
+PROJECT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")      # lsk-ssh-gate's project names
 
 
 def tree_mb(d):
@@ -153,8 +153,8 @@ def main(w):
         jobio.say(f"PONG {settings.HOST} {time.strftime('%Y-%m-%dT%H:%M:%S%z')} peer={settings.PEER}")
     elif j == "help":
         jobio.say(HELP)
-        jobio.say(f"lna-job md5 {settings.code_md5()}")
-        jobio.say(f"lna-server commit {git_commit()}")
+        jobio.say(f"lsk-job md5 {settings.code_md5()}")
+        jobio.say(f"lsk-server commit {git_commit()}")
     elif j == "status":
         overview.status()
     elif j == "projects":
@@ -171,7 +171,7 @@ def main(w):
         if anr := emu.close_anr(serial):                  # a dialog over the screen fails screen tests (L-15)
             jobio.say(anr)
         words = a[2:]
-        replace = "install=replace" in words                     # lna's word, never Gradle's (L-18)
+        replace = "install=replace" in words                     # Lanstoke's word, never Gradle's (L-18)
         words = [w for w in words if w != "install=replace"]
         if not any(not w.startswith("env=") for w in words):     # env= words alone keep the default task
             words = [*words, "connectedDebugAndroidTest"]
@@ -273,7 +273,7 @@ def main(w):
 
 
 def run(argv):
-    """lna-job <words...>: run one job, report how it ended (exit 0 pass, 1 fail, 2 refused, 130 cancelled)."""
+    """lsk-job <words...>: run one job, report how it ended (exit 0 pass, 1 fail, 2 refused, 130 cancelled)."""
     try:
         rc = main(argv) or 0
     except jobio.Refuse as e:
@@ -286,12 +286,12 @@ def run(argv):
     except KeyboardInterrupt:
         if jobio.JOB_ID:
             jobio.job_end("aborted", "cancelled")
-        settings.elog("CANCEL", "cancelled (lna-client.sh cancel, a stop, or the connection ended)",
+        settings.elog("CANCEL", "cancelled (lsk-client.sh cancel, a stop, or the connection ended)",
              f"job {jobio.JOB_ID}" if jobio.JOB_ID else "")
         sys.exit(130)
     except Exception as e:  # noqa: BLE001 - every crash is logged with its traceback, then reported
-        settings.elog("ERROR", f"lna-job failed: {e!r}", traceback.format_exc())
-        jobio.say(f"ERROR lna-job failed: {e!r}; the traceback is logged in {settings.LOGS}/errors.log on {settings.HOST}")
+        settings.elog("ERROR", f"lsk-job failed: {e!r}", traceback.format_exc())
+        jobio.say(f"ERROR lsk-job failed: {e!r}; the traceback is logged in {settings.LOGS}/errors.log on {settings.HOST}")
         if jobio.JOB_ID:
             try:
                 jobio.job_end("aborted", f"error: {e!r}")

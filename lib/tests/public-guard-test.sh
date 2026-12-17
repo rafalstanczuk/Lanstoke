@@ -11,12 +11,12 @@ trap 'rm -rf "$T"' EXIT
 W="$T/work"; R="$W/myrepo"; H="$T/home"
 mkdir -p "$R/.claude/hooks" "$W/OtherSecretApp" "$W/install" "$H/.ssh" "$H/.android/avd" "$T/elsewhere"
 cp "$REPO/.claude/hooks/public_guard.py" "$R/.claude/hooks/"
-printf 'Host buildbox-lna\n  HostName 192.0.2.7\n' > "$H/.ssh/config"
+printf 'Host buildbox-lsk\n  HostName 192.0.2.7\n' > "$H/.ssh/config"
 : > "$H/.android/avd/secret_phone34.ini"
 printf '.claude/public-guard.local\nlocal.conf\n' > "$R/.gitignore"
 printf 'PersonName\n' > "$R/.claude/public-guard.local"
 printf 'hello\nan old line naming OtherSecretApp stays\n' > "$R/README.md"
-printf 'build with --max-workers 2, then run install.sh\nLNA_MAX=1 install\nmax install\n' > "$R/BUILD.md"
+printf 'build with --max-workers 2, then run install.sh\nLSK_MAX=1 install\nmax install\n' > "$R/BUILD.md"
 git -C "$R" init -q && git -C "$R" config user.email t@example.com && git -C "$R" config user.name t
 git -C "$R" add -A && git -C "$R" -c core.hooksPath=/dev/null commit -qm init
 git init -q --bare "$T/origin.git" && git -C "$R" remote add origin "$T/origin.git" \
@@ -73,7 +73,7 @@ check("Edit: a word in public-guard.allow passes", hook("Edit", file_path=f"{R}/
 os.remove(f"{R}/.claude/public-guard.allow")
 # another machine: an account (USER=max) and a folder (install) named like words the code already uses
 check("Edit: the account name, already a word of the published code", hook("Edit", file_path=f"{R}/README.md",
-      old_string="hello", new_string="LNA_X_MAX=3 and --max-workers 3"), 0)
+      old_string="hello", new_string="LSK_X_MAX=3 and --max-workers 3"), 0)
 check("Edit: a folder name the published code already uses", hook("Edit", file_path=f"{R}/README.md",
       old_string="hello", new_string="then run install.sh again"), 0)
 check("Edit: the account name alone is still checked where it is new", hook("Edit", file_path=f"{R}/notes.md",

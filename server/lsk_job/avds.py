@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """AVDs changed for good (wipe, uninstall) and made or deleted by CLIENTs (avd create/delete/images)."""
 import json
 import os
@@ -13,7 +13,7 @@ from . import settings, devices, emu, jobio, locks
 
 
 # The jobs that change an AVD for good, and the setting that lists the AVDs each may change
-CHANGES = {"wipe": "LNA_WIPE_AVDS", "uninstall": "LNA_UNINSTALL_AVDS"}
+CHANGES = {"wipe": "LSK_WIPE_AVDS", "uninstall": "LSK_UNINSTALL_AVDS"}
 
 
 def change_list(change):
@@ -52,7 +52,7 @@ def stop_changed(avd):
     d = emu.emu_state(avd)
     if d and d.get("change") and d["peer"] == settings.PEER:
         return emu.emu_stop(avd, wait_s=120 if d["change"] == "uninstall" else 20,
-                            why=f"stopped by lna at the end of avd {d['change']}")
+                            why=f"stopped by Lanstoke at the end of avd {d['change']}")
     return None
 
 
@@ -65,7 +65,7 @@ def avd_wipe(avd):
     finally:
         stop_changed(avd)
     jobio.say(f"wiped avd {avd}: its data, cache and encryption key images are reset and its snapshots removed; it booted "
-        f"as {serial} and accepted {settings.HOST}'s adb key; stopped ({time.time() - t0:.0f}s). Every lna boot of it now "
+        f"as {serial} and accepted {settings.HOST}'s adb key; stopped ({time.time() - t0:.0f}s). Every Lanstoke boot of it now "
         f"starts from the wiped data, as a first boot")
 
 
@@ -104,8 +104,8 @@ def avd_uninstall(avd, pkg):
 
 
 # ----------------------------------------------------------------- AVD settings, disk, avd create/delete
-CREATED = settings.LNA / "created"                     # <avd>.json for each AVD a CLIENT made with avd create
-REQUESTS = settings.LNA / "setup-requests.txt"         # what CLIENTs asked for that the owner sets up by hand
+CREATED = settings.LSK / "created"                     # <avd>.json for each AVD a CLIENT made with avd create
+REQUESTS = settings.LSK / "setup-requests.txt"         # what CLIENTs asked for that the owner sets up by hand
 AVDMANAGER = str(settings.SDK / "cmdline-tools" / "latest" / "bin" / "avdmanager")
 IMAGE = re.compile(r"^system-images/android-[0-9]+(\.[0-9]+)?(-ext[0-9]+)?/[a-z][a-z0-9_-]*/"
                    r"(x86_64|x86|arm64-v8a|armeabi-v7a)$")
@@ -171,8 +171,8 @@ def avd_cfg(avd):
 
 
 def avd_run_mb(avd):
-    """Memory a running emulator of this AVD takes: its RAM + 1 GB, at least LNA_EMU_MIN_MB."""
-    return max(int(settings.CONF["LNA_EMU_MIN_MB"]), int(size_mb(avd_cfg(avd).get("hw.ramSize", "0"))) + 1024)
+    """Memory a running emulator of this AVD takes: its RAM + 1 GB, at least LSK_EMU_MIN_MB."""
+    return max(int(settings.CONF["LSK_EMU_MIN_MB"]), int(size_mb(avd_cfg(avd).get("hw.ramSize", "0"))) + 1024)
 
 
 def existing(path):
@@ -249,7 +249,7 @@ def request_setup(item, why):
 def avd_create(name, image, words):
     """avd create: a new AVD for a CLIENT's tests, made with the SDK's own tools (android sdk install for a
     missing system image, avdmanager for the AVD) in this host's AVD folder; then its config.ini settings.
-    On by default; with LNA_AVD_CREATE=off the order is written down for the owner instead."""
+    On by default; with LSK_AVD_CREATE=off the order is written down for the owner instead."""
     usage = (f"usage: avd create <name> system-images/android-N/<tag>/<abi> [device=<profile>] "
              f"[{'|'.join(f'{w}=<MB>' if w != 'cores' else 'cores=<N>' for w in AVD_SETTINGS)}] [keyboard=yes|no] "
              f"(avd images lists images and profiles)")
@@ -288,17 +288,17 @@ def avd_create(name, image, words):
     order = " ".join(["avd create", name, image, *words])
     # this host's user (server/install.sh setup) makes a CLIENT's written-down order: no switch, no count
     owner = settings.PEER == "local"
-    asked_by = os.environ.get("LNA_ASKED_BY", "") if owner else settings.PEER
-    if not owner and settings.CONF["LNA_AVD_CREATE"] != "on":
+    asked_by = os.environ.get("LSK_ASKED_BY", "") if owner else settings.PEER
+    if not owner and settings.CONF["LSK_AVD_CREATE"] != "on":
         new = request_setup(order, "a CLIENT's test AVD")
-        raise jobio.Refuse(f"{settings.HOST}'s user has turned avd create off (LNA_AVD_CREATE=off in lna.local.conf): "
+        raise jobio.Refuse(f"{settings.HOST}'s user has turned avd create off (LSK_AVD_CREATE=off in lsk.local.conf): "
                      f"not created; the order is {'written down' if new else 'already written down'} for them in "
                      f"{REQUESTS} (server/install.sh check lists it). Tell the user; meanwhile use an AVD from avd list")
     need_cmdline_tools("avd create")
-    if not owner and len(created_avds()) >= int(settings.CONF["LNA_AVD_CREATE_MAX"]):
-        raise jobio.Refuse(f"{settings.HOST} already has {len(created_avds())} AVDs made by CLIENTs (max {settings.CONF['LNA_AVD_CREATE_MAX']}): "
+    if not owner and len(created_avds()) >= int(settings.CONF["LSK_AVD_CREATE_MAX"]):
+        raise jobio.Refuse(f"{settings.HOST} already has {len(created_avds())} AVDs made by CLIENTs (max {settings.CONF['LSK_AVD_CREATE_MAX']}): "
                      f"{' '.join(f'{n}({created_by(n)})' for n in created_avds())}; reuse one, or avd delete one you made")
-    keep = int(settings.CONF["LNA_AVD_MIN_FREE_GB"])
+    keep = int(settings.CONF["LSK_AVD_MIN_FREE_GB"])
     need_avd = -(-int(size_mb(cfg.get("disk.dataPartition.size", "6144M"))) // 1024) + 2
     need_sdk = 0 if image_installed(image) else IMAGE_GB
     checks = ([("the SDK and the AVD folder", emu.avd_home(), need_sdk + need_avd)] if disk_dev(settings.SDK) == disk_dev(emu.avd_home())
@@ -306,7 +306,7 @@ def avd_create(name, image, words):
     for where, path, need in checks:
         if need and disk_gb(path) - need < keep:
             raise jobio.Refuse(f"not enough disk on {settings.HOST} for this AVD: {where} ({path}) has {disk_gb(path)} GB free, "
-                         f"the AVD may take {need} GB, and {keep} GB stay free (LNA_AVD_MIN_FREE_GB); nothing created")
+                         f"the AVD may take {need} GB, and {keep} GB stay free (LSK_AVD_MIN_FREE_GB); nothing created")
     with locks.Lock("sdk", wait_s=1800):
         if not image_installed(image):
             jobio.say(f"downloading {image} into {settings.HOST}'s SDK with the SDK's android tool (1-2 GB; minutes) ...")
@@ -366,7 +366,7 @@ def avd_delete(name):
         if who:
             raise jobio.Refuse(f"busy: {settings.HOST}/avd:{name} in local use: {who}")
         if pid := emu.avd_emulator_pid(name):
-            raise jobio.Refuse(f"busy: {settings.HOST}/avd:{name} runs outside lna (emulator pid {pid})")
+            raise jobio.Refuse(f"busy: {settings.HOST}/avd:{name} runs outside Lanstoke (emulator pid {pid})")
         folder = emu.avd_dir(name)
         if folder.is_symlink() or folder.resolve().parent != emu.avd_home().resolve():
             raise jobio.Refuse(f"avd {name}: its folder {folder} is not in {emu.avd_home()}; not deleted")
@@ -411,7 +411,7 @@ def errors_line(hours=24):
 
 
 def avd_create_line():
-    mode = "on" if settings.CONF["LNA_AVD_CREATE"] == "on" else f"off (orders are written down for {settings.HOST}'s user)"
-    return (f"avd create: {mode}  made by CLIENTs {len(created_avds())}/{settings.CONF['LNA_AVD_CREATE_MAX']}"
+    mode = "on" if settings.CONF["LSK_AVD_CREATE"] == "on" else f"off (orders are written down for {settings.HOST}'s user)"
+    return (f"avd create: {mode}  made by CLIENTs {len(created_avds())}/{settings.CONF['LSK_AVD_CREATE_MAX']}"
             f"  disk free GB: SDK {disk_gb(settings.SDK)}, AVD folder {disk_gb(emu.avd_home())} (a new AVD needs its data size + 2, "
-            f"a missing image {IMAGE_GB} more; {settings.CONF['LNA_AVD_MIN_FREE_GB']} stay free)")
+            f"a missing image {IMAGE_GB} more; {settings.CONF['LSK_AVD_MIN_FREE_GB']} stay free)")

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
-"""The per-peer bubblewrap box (lna-boxd): start, stop, run a command in it."""
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
+"""The per-peer bubblewrap box (lsk-boxd): start, stop, run a command in it."""
 import json
 import os
 import signal
@@ -16,7 +16,7 @@ from . import settings, jdk, jobio, locks
 
 
 # ----------------------------------------------------------------- box (sandbox)
-PROXY_PORT, ADB_PORT = 3128, 5037      # inside a box of its own network: lna-boxd relays them out
+PROXY_PORT, ADB_PORT = 3128, 5037      # inside a box of its own network: lsk-boxd relays them out
 PROXY_URL = f"http://127.0.0.1:{PROXY_PORT}"
 # a box of its own network: the proxy for curl-like tools, the wrapper and JVMs that read it from the environment
 PROXY_ENV = {**{k: PROXY_URL for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")},
@@ -24,15 +24,15 @@ PROXY_ENV = {**{k: PROXY_URL for k in ("http_proxy", "https_proxy", "HTTP_PROXY"
 
 
 def net_own():
-    """Boxes and AVDs get a network of their own (S-1, S-3): LNA_NETWORK=own (the default), with the sandbox on.
+    """Boxes and AVDs get a network of their own (S-1, S-3): LSK_NETWORK=own (the default), with the sandbox on.
     The answer for what starts now; a box or AVD started before keeps the network it got (its state says)."""
-    return settings.CONF["LNA_NETWORK"] == "own" and settings.CONF["LNA_SANDBOX"] == "1"
+    return settings.CONF["LSK_NETWORK"] == "own" and settings.CONF["LSK_SANDBOX"] == "1"
 
 
 def net_file(kind):
-    """lna's notes on a box's network, out of the box's reach (it writes all of settings.BOX): 'mode' (own or
+    """Lanstoke's notes on a box's network, out of the box's reach (it writes all of settings.BOX): 'mode' (own or
     shared, written at its start) and 'hosts' (its /etc/hosts)."""
-    d = settings.LNA / "boxnet"
+    d = settings.LSK / "boxnet"
     d.mkdir(mode=0o700, exist_ok=True)
     return d / f"{settings.PEER}.{kind}"
 
@@ -47,7 +47,7 @@ def box_net_mode():
 
 def box_write(rel, text):
     """Write a file under the box's folder from outside the box. Code in the box may have put a symlink at
-    any part of that path, and lna-job runs as the SERVER's user: no part of it is followed. A link or a file
+    any part of that path, and lsk-job runs as the SERVER's user: no part of it is followed. A link or a file
     where a folder belongs is replaced by a folder, and the file itself replaced by a rename."""
     jobio.write_under(settings.BOX, rel, text, dir_mode=0o700, mode=0o600)
 
@@ -62,14 +62,14 @@ def bind_private(srv, path):
 
 
 def write_box_props(own=None):
-    """The box's user-home gradle.properties: lna's own file, rewritten at every box start (and when
+    """The box's user-home gradle.properties: Lanstoke's own file, rewritten at every box start (and when
     missing), so a box started after an update gets the new settings, the JDK list among them. In a box of
-    its own network, Gradle (and the wrapper's download) go through lna-netd's proxy."""
+    its own network, Gradle (and the wrapper's download) go through lsk-netd's proxy."""
     own = net_own() if own is None else own
     found = [p for _, p in jdk.jdks()]
-    box_write("home/.gradle/gradle.properties", "# written by lna-job at each box start; per-peer Gradle settings on this host\n"
+    box_write("home/.gradle/gradle.properties", "# written by lsk-job at each box start; per-peer Gradle settings on this host\n"
                   "org.gradle.daemon=true\norg.gradle.daemon.idletimeout=1800000\n"
-                  f"org.gradle.workers.max={settings.CONF['LNA_GRADLE_WORKERS']}\n"
+                  f"org.gradle.workers.max={settings.CONF['LSK_GRADLE_WORKERS']}\n"
                   "org.gradle.caching=true\n"
                   + (f"org.gradle.java.installations.paths={','.join(found)}\n" if found else "")
                   + ("".join(f"systemProp.{k}={v}\n" for k, v in (
@@ -113,12 +113,12 @@ def box_alive():
         s.close()
 
 
-BOX_EXIT_WAIT_S = 25      # lna-boxd: TERM, up to 10 s, KILL, up to 5 s, exit
+BOX_EXIT_WAIT_S = 25      # lsk-boxd: TERM, up to 10 s, KILL, up to 5 s, exit
 
 
 def box_stop():
-    """Ask the peer's box to exit and wait until it has: lna-boxd keeps this connection open until
-    its process ends (an older lna-boxd too). False: no box ran; None: still exiting after the wait."""
+    """Ask the peer's box to exit and wait until it has: lsk-boxd keeps this connection open until
+    its process ends (an older lsk-boxd too). False: no box ran; None: still exiting after the wait."""
     if not box_alive():
         return False
     s = socket.socket(socket.AF_UNIX)
@@ -162,10 +162,10 @@ def box_start():
             had = "this host's network" if want == "own" else "a network of its own"
             # this job holds one Gradle slot itself: more of this peer's means another build runs in the box
             if locks.building_peers().count(settings.PEER) > 1:
-                jobio.say(f"your box runs on {had} (started before LNA_NETWORK={settings.CONF['LNA_NETWORK']} took "
+                jobio.say(f"your box runs on {had} (started before LSK_NETWORK={settings.CONF['LSK_NETWORK']} took "
                           f"effect): it changes when it next starts (box stop, or after it idles out)")
                 return
-            jobio.say(f"your box ran on {had} (started before LNA_NETWORK={settings.CONF['LNA_NETWORK']} took effect): "
+            jobio.say(f"your box ran on {had} (started before LSK_NETWORK={settings.CONF['LSK_NETWORK']} took effect): "
                       f"restarting it (its warm Gradle daemon goes)")
             if box_stop() is None:
                 raise jobio.Refuse(f"your box on {settings.HOST} is still stopping; send the job again in a minute")
@@ -180,7 +180,7 @@ def box_launch():
     write_box_props(own)
     tmp = box_tmp()
     hosts = net_file("hosts")                # in a network of its own: no DNS for the box's own name
-    hosts.write_text(f"127.0.0.1 localhost lna-box-{settings.PEER}\n::1 localhost ip6-localhost ip6-loopback\n")
+    hosts.write_text(f"127.0.0.1 localhost lsk-box-{settings.PEER}\n::1 localhost ip6-localhost ip6-loopback\n")
     # after --tmpfs /home, so a JDK in a home folder shows through it, read-only, like the SDK
     jdk_bind = [] if jh.startswith(jdk.BOX_RO) else ["--ro-bind", jh, jh]
     binds = []
@@ -200,17 +200,17 @@ def box_launch():
             "--ro-bind", str(settings.HERE), str(settings.HERE),
             "--bind", str(settings.WS), str(settings.WS),
             "--bind", str(settings.BOX), str(settings.BOX),
-            "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--hostname", f"lna-box-{settings.PEER}",
+            "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--hostname", f"lsk-box-{settings.PEER}",
             *(["--unshare-net", "--die-with-parent"] if own else []),
             "--new-session", "--chdir", str(settings.WS),
             "--setenv", "HOME", str(settings.BOX / "home"),
-            "/usr/bin/python3", "-I", str(settings.HERE / "lna-boxd"), str(box_socket()),
-            str(int(settings.CONF["LNA_BOX_IDLE_MIN"]) * 60),
+            "/usr/bin/python3", "-I", str(settings.HERE / "lsk-boxd"), str(box_socket()),
+            str(int(settings.CONF["LSK_BOX_IDLE_MIN"]) * 60),
             # in a network of its own: Gradle's proxy port, and adb's (a test job bridges it to its AVD)
             *([f"--relay={PROXY_PORT}={settings.BOX / 'net.sock'}", f"--relay={ADB_PORT}={settings.BOX / 'adb.sock'}"]
               if own else [])]
-    if own:       # lna-netd: the box's only way out (public addresses), and the parent of its bwrap
-        argv = ["/usr/bin/python3", "-I", str(settings.HERE / "lna-netd"), str(settings.BOX / "net.sock"),
+    if own:       # lsk-netd: the box's only way out (public addresses), and the parent of its bwrap
+        argv = ["/usr/bin/python3", "-I", str(settings.HERE / "lsk-netd"), str(settings.BOX / "net.sock"),
                 str(settings.LOGS / f"net-box-{settings.PEER}.log"), f"box {settings.PEER}", "--", *argv]
     net_file("mode").write_text("own" if own else "shared")
     log = open(settings.LOGS / f"box-{settings.PEER}.log", "a")
@@ -219,7 +219,7 @@ def box_launch():
     for _ in range(100):
         if box_alive():
             jobio.say(f"box for {settings.PEER} started (sandbox; the Gradle daemon stays warm in it)"
-                      + ("; network of its own: public addresses only, through lna's filter" if own else ""))
+                      + ("; network of its own: public addresses only, through Lanstoke's filter" if own else ""))
             return
         time.sleep(0.2)
     raise jobio.Refuse(f"sandbox failed to start; see {settings.LOGS}/box-{settings.PEER}.log on {settings.HOST}")
@@ -227,7 +227,7 @@ def box_launch():
 
 NET_PROBE = ("import socket\ns = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen()\n"
              "socket.create_connection(s.getsockname(), timeout=2).close(); print('lo ok')")
-# an AVD's own network (S-3) needs more: a user namespace whose CAP_NET_BIND_SERVICE lets lna-emud take DNS on
+# an AVD's own network (S-3) needs more: a user namespace whose CAP_NET_BIND_SERVICE lets lsk-emud take DNS on
 # 127.0.0.53:53, /dev/kvm read-write through --dev-bind, and no USB devices (an empty /dev/bus)
 AVD_PROBE = ("import os, socket\n"
              "u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(('127.0.0.53', 53))\n"
@@ -264,7 +264,7 @@ def net_isolation_probe():
 
 
 class AdbBridge:
-    """For one test job: the box's 127.0.0.1:5037 (lna-boxd relays it to <box>/adb.sock) reaches this AVD's own
+    """For one test job: the box's 127.0.0.1:5037 (lsk-boxd relays it to <box>/adb.sock) reaches this AVD's own
     adb server (S-3), which knows only that AVD, and only while the job runs. Without it, adb in a box of its own
     network finds no server at all."""
 
@@ -332,12 +332,12 @@ def _bridge(a, b):
     b.close()
 
 
-STOP_WAIT_S = 20          # lna-boxd: TERM, up to 10 s, then KILL
+STOP_WAIT_S = 20          # lsk-boxd: TERM, up to 10 s, then KILL
 ALARM_MARGIN_S = 60       # the backstop alarm fires this long after a command's own deadline
 
 
 class BoxTimeout(Exception):
-    """A command's time cap, raised by SIGALRM wherever lna-job waits (a write that blocks included)."""
+    """A command's time cap, raised by SIGALRM wherever lsk-job waits (a write that blocks included)."""
 
 
 def _alarm(signum, frame):
@@ -348,7 +348,7 @@ def box_run(argv, cwd, env, timeout_s):
     """Run argv inside the peer's box; stream output; return exit code (124 = timeout).
     On a cancel or the timeout the command is stopped and waited for (bounded) before this returns,
     so the gradle lock is never free while the command still runs."""
-    if settings.CONF["LNA_SANDBOX"] != "1":           # the owner turned the sandbox off
+    if settings.CONF["LSK_SANDBOX"] != "1":           # the owner turned the sandbox off
         p = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              start_new_session=True)
         expired = threading.Event()
@@ -413,7 +413,7 @@ def box_run(argv, cwd, env, timeout_s):
 
     def stop_command():
         """Half-close: the box stops the command (TERM, then KILL), sends its X frame and closes. Wait
-        for that close, bounded; an older lna-boxd notices only its next write, so the bound ends the
+        for that close, bounded; an older lsk-boxd notices only its next write, so the bound ends the
         wait then. Read to EOF, not frame by frame: a cancel can land between a header and its data."""
         try:
             s.shutdown(socket.SHUT_WR)

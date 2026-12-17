@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """Run a command with a pseudo-terminal as its controlling terminal, typing answers into it.
 
   ptyrun.py <answers-file> <tty-transcript> <stdin-file> <out-file> -- <command...>

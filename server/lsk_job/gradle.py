@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """Gradle jobs: allowed flags and env words, workers, the build in the box, collecting outputs."""
 import contextlib
 import os
@@ -26,16 +26,16 @@ WORKERS = re.compile(r"^--max-workers=([0-9]{1,2})$")
 
 
 def job_workers():
-    """--max-workers for a build that names none: the CPUs the load leaves free now, 1..LNA_GRADLE_WORKERS."""
-    cpus, la, cap = os.cpu_count() or 1, os.getloadavg()[0], int(settings.CONF["LNA_GRADLE_WORKERS"])
-    return max(1, min(cap, int(cpus - la))), f"{cpus} CPUs, load {la:.1f}, at most LNA_GRADLE_WORKERS={cap}"
+    """--max-workers for a build that names none: the CPUs the load leaves free now, 1..LSK_GRADLE_WORKERS."""
+    cpus, la, cap = os.cpu_count() or 1, os.getloadavg()[0], int(settings.CONF["LSK_GRADLE_WORKERS"])
+    return max(1, min(cap, int(cpus - la))), f"{cpus} CPUs, load {la:.1f}, at most LSK_GRADLE_WORKERS={cap}"
 
 
 # env=<NAME>=<value> words: environment variables for the build and its JVM tests (L-10). Never the
-# box's own settings (every name box_env_vars sets, and the proxy's), JVM options, the loader, adb or lna's own.
+# box's own settings (every name box_env_vars sets, and the proxy's), JVM options, the loader, adb or Lanstoke's own.
 ENV_WORD = re.compile(r"^env=([A-Z][A-Z0-9_]{0,63})=([A-Za-z0-9._,:/#@+=*$-]{0,200})$")
 ENV_DENY = {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVA_OPTS", "CLASSPATH", "SHELL", "USER"}
-ENV_DENY_PREFIX = ("LD_", "GRADLE_", "ANDROID_", "ADB_", "JAVA_", "JDK_", "LNA_")
+ENV_DENY_PREFIX = ("LD_", "GRADLE_", "ANDROID_", "ADB_", "JAVA_", "JDK_", "LSK_")
 ENV_MAX = 16
 
 
@@ -53,7 +53,7 @@ def split_env(args):
                          "value: letters, digits ._,:/#@+=*$-)")
         name = m.group(1)
         if name in deny or name.startswith(ENV_DENY_PREFIX):
-            raise jobio.Refuse(f"env {name} not allowed: the box sets it, or it changes the JVM, the loader, adb or lna")
+            raise jobio.Refuse(f"env {name} not allowed: the box sets it, or it changes the JVM, the loader, adb or Lanstoke")
         env[name] = m.group(2)
     if len(env) > ENV_MAX:
         raise jobio.Refuse(f"at most {ENV_MAX} env words")
@@ -92,7 +92,7 @@ def gradle_args(args):
 
 
 BUILD_SUBS = ("outputs", "reports", "test-results")
-TMP_DEPTH = 4                                  # /tmp/lna-box-<peer>/<root>/<module>/<sub-module>
+TMP_DEPTH = 4                                  # /tmp/lsk-box-<peer>/<root>/<module>/<sub-module>
 
 
 def build_dirs(proj):
@@ -320,7 +320,7 @@ def java_home_arg(proj):
         raise jobio.Refuse(
             f"the project's gradle.properties pins org.gradle.java.home={pin}, which {settings.HOST} does not have"
             + (f", and {settings.HOST} has no JDK {v} (written down for its user: server/install.sh setup)" if v
-               else ", and lna cannot tell its Java version from that path")
+               else ", and Lanstoke cannot tell its Java version from that path")
             + f". {settings.HOST}'s JDKs: {jdk.jdks_text()}. Comment out that line in your copy (Gradle then runs on "
             f"{settings.HOST}'s JDK), or name a JDK version in the path")
     jobio.say(f"java home: the project pins org.gradle.java.home={pin}, which {settings.HOST} does not have; this build "
@@ -333,7 +333,7 @@ def test_bridge(serial, adb_target):
     """A test job's way from its box to its AVD, checked against the box that runs it (box_start may keep a box
     on this host's network while another build of this CLIENT runs in it): an AVD of its own network through
     the bridge, from a box of its own network only; an AVD on this host's network from a box on it."""
-    if not serial or settings.CONF["LNA_SANDBOX"] != "1":
+    if not serial or settings.CONF["LSK_SANDBOX"] != "1":
         yield
         return
     box.box_start()
@@ -362,7 +362,7 @@ def do_gradle(proj_name, args, serial=None, kind="gradle", replace=False):
         if box.net_own() != own_avd:
             avd = d["avd"] if d else serial
             raise jobio.Refuse(f"avd {avd} runs on {'a network of its own' if own_avd else "this host's network"} (started "
-                               f"before LNA_NETWORK={settings.CONF['LNA_NETWORK']} took effect on {settings.HOST}), which a "
+                               f"before LSK_NETWORK={settings.CONF['LSK_NETWORK']} took effect on {settings.HOST}), which a "
                                f"build here cannot reach: avd stop {avd}, then send the test again")
         adb_target = d["adb"] if own_avd else None
     jobio.job_start(kind, [kind, proj_name, *args])
@@ -375,28 +375,28 @@ def do_gradle(proj_name, args, serial=None, kind="gradle", replace=False):
     if serial:
         devices.device_logs_start(serial)
     try:
-        end = time.time() + int(settings.CONF["LNA_QUEUE_MIN"]) * 60
+        end = time.time() + int(settings.CONF["LSK_QUEUE_MIN"]) * 60
         # never two jobs in one project; then one of the host's Gradle slots, within the same wait
-        with locks.Lock(f"proj@{settings.PEER}@{proj_name}", wait_s=int(settings.CONF["LNA_QUEUE_MIN"]) * 60), \
+        with locks.Lock(f"proj@{settings.PEER}@{proj_name}", wait_s=int(settings.CONF["LSK_QUEUE_MIN"]) * 60), \
                 (locks.Lock(f"adb@{settings.PEER}", wait_s=max(0, int(end - time.time()))) if adb_target   # one box port 5037
                  else contextlib.nullcontext()), \
                 locks.GradleSlot(wait_s=max(0, int(end - time.time()))), \
                 test_bridge(serial, adb_target):
-            # local use: hold who gradle; lna's own other builds are told apart by their workspace dir
-            locks.wait_local("gradle", int(settings.CONF["LNA_QUEUE_MIN"]) * 60)
+            # local use: hold who gradle; Lanstoke's own other builds are told apart by their workspace dir
+            locks.wait_local("gradle", int(settings.CONF["LSK_QUEUE_MIN"]) * 60)
             if not any(WORKERS.match(a) for a in gargs):            # sized now, after any wait
                 n, why = job_workers()
                 gargs.append(f"--max-workers={n}")
                 jobio.say(f"workers: {n} ({why})")
             (proj / "gradlew").chmod(0o755)
             rc = box.box_run([str(proj / "gradlew"), "--console=plain", *gargs], proj, box.box_env(serial, env),
-                         int(settings.CONF["LNA_GRADLE_MAX_MIN"]) * 60)
+                         int(settings.CONF["LSK_GRADLE_MAX_MIN"]) * 60)
             if rc not in (0, 124, 255) and sdk.sdk_auto_install():
                 jobio.say(f"building again, now that {settings.HOST}'s SDK has what the build asked for")
                 jobio.LOGF.flush()
                 log_from = (settings.LOGS / f"{jobio.JOB_ID}.log").stat().st_size
                 rc = box.box_run([str(proj / "gradlew"), "--console=plain", *gargs], proj, box.box_env(serial, env),
-                             int(settings.CONF["LNA_GRADLE_MAX_MIN"]) * 60)
+                             int(settings.CONF["LSK_GRADLE_MAX_MIN"]) * 60)
             # install=replace (L-18): an app on the AVD signed with another key goes for this session, and the test
             # runs once more; at most twice (the app, then its test APK), as the SDK's own retry above
             for _ in range(2):
@@ -410,7 +410,7 @@ def do_gradle(proj_name, args, serial=None, kind="gradle", replace=False):
                 jobio.LOGF.flush()
                 log_from = (settings.LOGS / f"{jobio.JOB_ID}.log").stat().st_size
                 rc = box.box_run([str(proj / "gradlew"), "--console=plain", *gargs], proj, box.box_env(serial, env),
-                                 int(settings.CONF["LNA_GRADLE_MAX_MIN"]) * 60)
+                                 int(settings.CONF["LSK_GRADLE_MAX_MIN"]) * 60)
             if serial and rc not in (0, 124, 255) and not replace and (
                     pkg := devices.incompatible_pkg(jobio.job_log(log_from))):
                 jobio.say(f"hint: {pkg} on the AVD is signed with another key: add install=replace to uninstall it for "
@@ -433,10 +433,10 @@ def do_gradle(proj_name, args, serial=None, kind="gradle", replace=False):
             jobio.say(f"missing on {settings.HOST}: the build needs {' '.join(lacks)}, which {settings.HOST}'s SDK does not have"
                 + (f" ({' '.join(unfinished)}: an install there was never finished)" if unfinished else "")
                 + f". The box's SDK is read-only, so a build cannot add it. "
-                + ("lna-client.sh sdk install <package> asks " + settings.HOST + " to install it"
+                + ("lsk-client.sh sdk install <package> asks " + settings.HOST + " to install it"
                    if all(sdk.SDK_PKG.match(p) for p in lacks) else "")
-                + (f" (LNA_SDK_AUTO_INSTALL is off on {settings.HOST}, so builds do not install it themselves)"
-                   if settings.CONF["LNA_SDK_AUTO_INSTALL"] != "on" else "")
+                + (f" (LSK_SDK_AUTO_INSTALL is off on {settings.HOST}, so builds do not install it themselves)"
+                   if settings.CONF["LSK_SDK_AUTO_INSTALL"] != "on" else "")
                 + f"; or {settings.HOST}'s user installs it in Android Studio's SDK Manager.")
         if TOOLCHAIN.search(text):
             jobio.say(f"hint: the build wants a JDK the box does not have. The box sees: {jdk.jdks_text()}. "

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """Job records: jobs, a peer's own job, the reaper."""
 import json
 import os
@@ -10,7 +10,7 @@ from . import settings, emu, jobio, locks
 
 
 def running_ids(peer=None):
-    """Ids of the lna jobs whose process still runs: one peer's, or every peer's."""
+    """Ids of the Lanstoke jobs whose process still runs: one peer's, or every peer's."""
     ids = set()
     for f in settings.JOBS.glob("*.json"):
         try:
@@ -50,14 +50,14 @@ def job_for_me(jid):
 
 
 def reap():
-    idle = int(settings.CONF["LNA_EMU_IDLE_MIN"]) * 60
+    idle = int(settings.CONF["LSK_EMU_IDLE_MIN"]) * 60
     building = locks.building_peers()
     for f in settings.EMUS.glob("*.json"):
         d = emu.emu_state(f.stem)
         if d and time.time() - d["last_used"] > idle:
             if d["peer"] in building:
                 continue                      # its owner is building/testing right now
-            emu.emu_stop(d["avd"], by_reaper=True, why=f"stopped by lna: idle for {idle // 60} min (LNA_EMU_IDLE_MIN; "
+            emu.emu_stop(d["avd"], by_reaper=True, why=f"stopped by Lanstoke: idle for {idle // 60} min (LSK_EMU_IDLE_MIN; "
                          f"last used {time.strftime('%H:%M:%S', time.localtime(d['last_used']))})")
             print(f"reaped idle emulator {d['avd']} ({d['peer']})")
     cutoff = time.time() - 14 * 86400        # keep 14 days of job records and logs

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """Locks and slots: file locks, Gradle slots, the owner's own use (the holders tool, local Gradle)."""
 import fcntl
 import os
@@ -60,8 +60,8 @@ def lock_held(name):
 
 
 def gradle_slots():
-    """LNA_MAX_GRADLE lock names: gradle, gradle-2, ... (one Gradle job each)."""
-    return ["gradle"] + [f"gradle-{i}" for i in range(2, max(1, int(settings.CONF["LNA_MAX_GRADLE"])) + 1)]
+    """LSK_MAX_GRADLE lock names: gradle, gradle-2, ... (one Gradle job each)."""
+    return ["gradle"] + [f"gradle-{i}" for i in range(2, max(1, int(settings.CONF["LSK_MAX_GRADLE"])) + 1)]
 
 
 def building_peers():
@@ -75,8 +75,8 @@ def building_peers():
 
 
 class GradleSlot:
-    """One of the LNA_MAX_GRADLE Gradle slots. A slot beside a running build is taken only while
-    LNA_GRADLE_MIN_MB is available. Waits up to wait_s, printing QUEUED once."""
+    """One of the LSK_MAX_GRADLE Gradle slots. A slot beside a running build is taken only while
+    LSK_GRADLE_MIN_MB is available. Waits up to wait_s, printing QUEUED once."""
 
     def __init__(self, wait_s):
         self.wait_s, self.f, self.name = wait_s, None, None
@@ -89,7 +89,7 @@ class GradleSlot:
         if not free:
             owners = [(settings.LOCKS / f"{s}.owner").read_text().strip() if (settings.LOCKS / f"{s}.owner").exists() else "?" for s in held]
             return "held by " + ", ".join(owners)
-        need, avail = int(settings.CONF["LNA_GRADLE_MIN_MB"]), host.mem_avail_mb()
+        need, avail = int(settings.CONF["LSK_GRADLE_MIN_MB"]), host.mem_avail_mb()
         if held and avail < need:
             return f"{len(held)} build(s) running and {avail} MB available; a build beside them needs {need} MB"
         f = open(settings.LOCKS / f"{free[0]}.lock", "a+")
@@ -119,16 +119,16 @@ class GradleSlot:
         self.f.close()
 
 
-# Local use: what this host's own user and Claude sessions run outside lna. The holders tool
+# Local use: what this host's own user and Claude sessions run outside Lanstoke. The holders tool
 # (`hold who <res>`) reports a live holder, or a running emulator / gradlew chain it discovers.
-# It sees lna's own emulators and builds too, so it is asked only where lna has none of its own:
-# for an AVD lna does not run, and for Gradle while lna holds its host-wide gradle lock.
+# It sees Lanstoke's own emulators and builds too, so it is asked only where Lanstoke has none of its own:
+# for an AVD Lanstoke does not run, and for Gradle while Lanstoke holds its host-wide gradle lock.
 HOLD_ENV_DROP = ("CLAUDE_CODE_SESSION_ID", "HOLD_SESSION_ID", "CLAUDE_PID", "HOLD_PID", "HOLDERS_DIR")
 
 
 def hold_tool():
-    """The holders tool, or None: the owner set LNA_HOLD=off, or this host has none (then not checked)."""
-    p = settings.CONF["LNA_HOLD"]
+    """The holders tool, or None: the owner set LSK_HOLD=off, or this host has none (then not checked)."""
+    p = settings.CONF["LSK_HOLD"]
     return None if p == "off" or not os.access(p, os.X_OK) else p
 
 
@@ -153,26 +153,26 @@ def local_user(res):
     if not line:
         return ""
     f = line.split("|") + [""] * 5           # resource|session|pid|cwd|what-or-purpose[|since]
-    m = LNA_CHAIN.match(f[4])
-    if res == "gradle" and m and lna_own(m.group(1)):
-        # hold who names only its first match: here another lna build. A local build may be behind it.
+    m = LSK_CHAIN.match(f[4])
+    if res == "gradle" and m and lsk_own(m.group(1)):
+        # hold who names only its first match: here another Lanstoke build. A local build may be behind it.
         return local_gradle_chain()
     sess = "no Claude session" if f[1] in ("", "unknown") else f"Claude session {f[1][:8]}"
     text = f"{f[4] or 'held'} ({sess}, project {Path(f[3]).name or '?'})"
     return "".join(c for c in text if c.isprintable())[:160]
 
 
-LNA_CHAIN = re.compile(r"^gradle chain pid [0-9]+ in (/.*)$")    # a running Gradle wrapper, as hold reports it
+LSK_CHAIN = re.compile(r"^gradle chain pid [0-9]+ in (/.*)$")    # a running Gradle wrapper, as hold reports it
 
 
-def lna_own(path):
-    """True for a dir in lna's workspaces (where lna's own builds run, in the box or not)."""
-    ws = os.path.realpath(settings.LNA / "ws")
+def lsk_own(path):
+    """True for a dir in Lanstoke's workspaces (where Lanstoke's own builds run, in the box or not)."""
+    ws = os.path.realpath(settings.LSK / "ws")
     return path == ws or path.startswith(ws + "/")
 
 
 def local_gradle_chain():
-    """A running Gradle wrapper outside lna's workspaces (local use) as one line, or ''. Looks for the
+    """A running Gradle wrapper outside Lanstoke's workspaces (local use) as one line, or ''. Looks for the
     holders tool's pattern; a wrapper whose working dir cannot be read counts as local."""
     try:
         r = subprocess.run(["pgrep", "-f", "org[.]gradle[.]appname=gradle[w]"], capture_output=True, text=True,
@@ -186,7 +186,7 @@ def local_gradle_chain():
             continue                          # ended meanwhile
         except OSError:
             cwd = "?"
-        if not lna_own(cwd):
+        if not lsk_own(cwd):
             return "".join(c for c in f"gradle chain pid {pid} in {cwd} (no Claude session known)" if c.isprintable())[:160]
     return ""
 

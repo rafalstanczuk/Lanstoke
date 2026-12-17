@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
-# Token benchmark of a CLIENT's Claude session, before and after a change to what lna answers (BACKLOG I-1).
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
+# Token benchmark of a CLIENT's Claude session, before and after a change to what Lanstoke answers (BACKLOG I-1).
 #
-# Everything runs on this machine. A local "SERVER" (the real lna-server.py, lna-ssh-gate and lna-job of a
-# given commit, the real SDK, a box and an AVD of its own) is reached by lna-client.sh through a fake ssh that
+# Everything runs on this machine. A local "SERVER" (the real lsk-server.py, lsk-ssh-gate and lsk-job of a
+# given commit, the real SDK, a box and an AVD of its own) is reached by lsk-client.sh through a fake ssh that
 # runs the gate as sshd's forced command would, and rsync through it as well. Nothing leaves this machine and
 # the real ~/.ssh is never read. Claude sessions run headless (`claude -p`, the user's own login; never
-# ANTHROPIC_API_KEY), with lna-client.sh on their PATH pointing at that local SERVER.
+# ANTHROPIC_API_KEY), with lsk-client.sh on their PATH pointing at that local SERVER.
 #
 #   bench-client-tokens.sh up <git-ref>              the local SERVER on that commit's code (git archive)
 #   bench-client-tokens.sh prepare                   the AVD (avd create, once), a warm-up build, the APKs S3/S4 use
@@ -22,41 +22,41 @@
 # in use, start it that way.
 #
 # Settings (environment):
-#   LNA_BENCH_PROJECT      a test Android project (an app module with instrumented tests); copied, never changed
-#   LNA_BENCH_MODULE       its app module (app); LNA_BENCH_RUNNER its runner (androidx.test.runner.AndroidJUnitRunner)
-#   LNA_BENCH_TEST_CLASS   the instrumented test class S3 runs
-#   LNA_BENCH_AVD          the AVD's name (lnabench35), made by avd create from LNA_BENCH_IMAGE
-#                          (system-images/android-35/google_apis/x86_64) in LNA_BENCH_AVD_HOME (an AVD folder of its own)
-#   LNA_BENCH_DIR          the local SERVER's files (/tmp/lna-bench): LNA_HOME, code, fakes, run folders
-#   LNA_BENCH_OUT          answers, transcripts and the report ($LNA_BENCH_DIR/out): keep it
-#   LNA_BENCH_CLIENT       a real lna-client.sh: the runs go to the real SERVER it reaches (up and down only read
-#                          what it runs and stop the AVD and this CLIENT's box); LNA_BENCH_AVD then names its AVD
-#   LNA_BENCH_L21=1        answers also runs a build right after the test job, the box kept (BACKLOG L-21)
-#   LNA_BENCH_FIRST_RUN    the number of the first round sessions runs (1): more rounds later, numbered on
-#   LNA_BENCH_SKILL        the SKILL.md sessions load, recorded per run (~/.claude/skills/lna-android-remote/SKILL.md)
-#   LNA_BENCH_DEADLINE     epoch seconds after which sessions starts no new round (each round: every scenario once)
-#   LNA_BENCH_MODEL        claude --model (empty: the CLI's default); LNA_BENCH_BUDGET --max-budget-usd per session (5)
-#   LNA_BENCH_JAVA_HOME    the JDK Gradle's launcher runs on in the box (LNA_JAVA_HOME; empty: /usr/bin/java's)
+#   LSK_BENCH_PROJECT      a test Android project (an app module with instrumented tests); copied, never changed
+#   LSK_BENCH_MODULE       its app module (app); LSK_BENCH_RUNNER its runner (androidx.test.runner.AndroidJUnitRunner)
+#   LSK_BENCH_TEST_CLASS   the instrumented test class S3 runs
+#   LSK_BENCH_AVD          the AVD's name (lskbench35), made by avd create from LSK_BENCH_IMAGE
+#                          (system-images/android-35/google_apis/x86_64) in LSK_BENCH_AVD_HOME (an AVD folder of its own)
+#   LSK_BENCH_DIR          the local SERVER's files (/tmp/lsk-bench): LSK_HOME, code, fakes, run folders
+#   LSK_BENCH_OUT          answers, transcripts and the report ($LSK_BENCH_DIR/out): keep it
+#   LSK_BENCH_CLIENT       a real lsk-client.sh: the runs go to the real SERVER it reaches (up and down only read
+#                          what it runs and stop the AVD and this CLIENT's box); LSK_BENCH_AVD then names its AVD
+#   LSK_BENCH_L21=1        answers also runs a build right after the test job, the box kept (BACKLOG L-21)
+#   LSK_BENCH_FIRST_RUN    the number of the first round sessions runs (1): more rounds later, numbered on
+#   LSK_BENCH_SKILL        the SKILL.md sessions load, recorded per run (~/.claude/skills/lsk-android-remote/SKILL.md)
+#   LSK_BENCH_DEADLINE     epoch seconds after which sessions starts no new round (each round: every scenario once)
+#   LSK_BENCH_MODEL        claude --model (empty: the CLI's default); LSK_BENCH_BUDGET --max-budget-usd per session (5)
+#   LSK_BENCH_JAVA_HOME    the JDK Gradle's launcher runs on in the box (LSK_JAVA_HOME; empty: /usr/bin/java's)
 #   ANDROID_HOME           the SDK (~/Android/Sdk)
 set -euo pipefail
 CLONE="$(cd "$(dirname "$0")/../.." && pwd)"
-B="${LNA_BENCH_DIR:-/tmp/lna-bench}"
-OUT="${LNA_BENCH_OUT:-$B/out}"
-AVD="${LNA_BENCH_AVD:-lnabench35}"
-IMAGE="${LNA_BENCH_IMAGE:-system-images/android-35/google_apis/x86_64}"
-AVD_HOME="${LNA_BENCH_AVD_HOME:-$B/avd}"
+B="${LSK_BENCH_DIR:-/tmp/lsk-bench}"
+OUT="${LSK_BENCH_OUT:-$B/out}"
+AVD="${LSK_BENCH_AVD:-lskbench35}"
+IMAGE="${LSK_BENCH_IMAGE:-system-images/android-35/google_apis/x86_64}"
+AVD_HOME="${LSK_BENCH_AVD_HOME:-$B/avd}"
 SDK="${ANDROID_HOME:-$HOME/Android/Sdk}"
-MODULE="${LNA_BENCH_MODULE:-app}"
-RUNNER="${LNA_BENCH_RUNNER:-androidx.test.runner.AndroidJUnitRunner}"
-BUDGET="${LNA_BENCH_BUDGET:-5}"
+MODULE="${LSK_BENCH_MODULE:-app}"
+RUNNER="${LSK_BENCH_RUNNER:-androidx.test.runner.AndroidJUnitRunner}"
+BUDGET="${LSK_BENCH_BUDGET:-5}"
 PROJ=benchapp                       # the folder every run works in, so the SERVER project has this name
 # the skill text a session loads: the user's own skills folder links it (client/install.sh), else this clone's
-SKILL_LOADED="${LNA_BENCH_SKILL:-$HOME/.claude/skills/lna-android-remote/SKILL.md}"
-[[ -f "$SKILL_LOADED" ]] || SKILL_LOADED="$CLONE/client/skills/lna-android-remote/SKILL.md"
-# LNA_BENCH_CLIENT: a real lna-client.sh, so the runs go to the real SERVER it reaches (only its answers and
+SKILL_LOADED="${LSK_BENCH_SKILL:-$HOME/.claude/skills/lsk-android-remote/SKILL.md}"
+[[ -f "$SKILL_LOADED" ]] || SKILL_LOADED="$CLONE/client/skills/lsk-android-remote/SKILL.md"
+# LSK_BENCH_CLIENT: a real lsk-client.sh, so the runs go to the real SERVER it reaches (only its answers and
 # times change; up and down then only read and stop): the CLIENT's own settings, keys and SSH
-REMOTE="${LNA_BENCH_CLIENT:-}"
-CLI="${REMOTE:-$B/bin/lna-client.sh}"
+REMOTE="${LSK_BENCH_CLIENT:-}"
+CLI="${REMOTE:-$B/bin/lsk-client.sh}"
 FAKE_KEY="AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE"
 
 say() { printf 'bench %s: %s\n' "$(date +%T)" "$*" >&2; }
@@ -64,10 +64,10 @@ die() { say "$*"; exit 2; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 app_id() { cat "$B/app_id"; }
 
-# ---- the fakes: lna-client.sh reaches the local SERVER as if over SSH ------------------------------------
+# ---- the fakes: lsk-client.sh reaches the local SERVER as if over SSH ------------------------------------
 fakes() {
-  mkdir -p "$B/bin" "$B/chome/.ssh" "$B/lna" "$B/boxtmp" "$AVD_HOME" "$OUT"
-  echo "bench-lna ssh-ed25519 $FAKE_KEY" > "$B/chome/.ssh/known_hosts"
+  mkdir -p "$B/bin" "$B/chome/.ssh" "$B/lsk" "$B/boxtmp" "$AVD_HOME" "$OUT"
+  echo "bench-lsk ssh-ed25519 $FAKE_KEY" > "$B/chome/.ssh/known_hosts"
   printf '%s\n' "$HOME" > "$B/real_home"
   # ssh-keyscan: the pinned key answers at any address; nc: port 22 is open at 127.0.0.1 only
   printf '#!/usr/bin/env bash\necho "${@: -1} ssh-ed25519 %s"\n' "$FAKE_KEY" > "$B/bin/ssh-keyscan"
@@ -86,30 +86,30 @@ while (( i < \${#args[@]} )); do
 done
 code="\$(cat "\$B/current")"
 exec env SSH_ORIGINAL_COMMAND="\${args[*]:i+1}" SSH_CLIENT="127.0.0.1 50000 22" HOME="\$(cat "\$B/real_home")" \\
-  LNA_HOME="\$B/lna" LNA_PORT="\$(cat "\$B/port")" LNA_CONF="\$B/server.conf" \\
-  python3 -I -B "\$code/server/lna-ssh-gate" bench
+  LSK_HOME="\$B/lsk" LSK_PORT="\$(cat "\$B/port")" LSK_CONF="\$B/server.conf" \\
+  python3 -I -B "\$code/server/lsk-ssh-gate" bench
 EOF
-  # lna-client.sh: the current code's, with a home of its own (pinned fake key, caches); update moves nothing
+  # lsk-client.sh: the current code's, with a home of its own (pinned fake key, caches); update moves nothing
   cat > "$CLI" <<EOF
 #!/usr/bin/env bash
 B="$B"
 [[ "\${1:-}" == update ]] && exit 0
 code="\$(cat "\$B/current")"
-exec env HOME="\$B/chome" PATH="\$B/bin:\$PATH" LNA_CONF=/dev/null LNA_ALIAS=bench-lna LNA_USER=bench \\
-  LNA_ADDR=127.0.0.1 LNA_SSH_KEY="\$B/chome/.ssh/none" LNA_SSH_REUSE=0 bash "\$code/client/lna-client.sh" "\$@"
+exec env HOME="\$B/chome" PATH="\$B/bin:\$PATH" LSK_CONF=/dev/null LSK_ALIAS=bench-lsk LSK_USER=bench \\
+  LSK_ADDR=127.0.0.1 LSK_SSH_KEY="\$B/chome/.ssh/none" LSK_SSH_REUSE=0 bash "\$code/client/lsk-client.sh" "\$@"
 EOF
   chmod +x "$B/bin/"*
   cat > "$B/server.conf" <<EOF
 ANDROID_HOME=$SDK
 ANDROID_AVD_HOME=$AVD_HOME
-LNA_BOX_TMP_ROOT=$B/boxtmp
-LNA_HOLD=off
-LNA_NETWORK=own
-LNA_MAX_EMUS=1
-LNA_EMU_IDLE_MIN=600
-LNA_AVD_MIN_FREE_GB=10
+LSK_BOX_TMP_ROOT=$B/boxtmp
+LSK_HOLD=off
+LSK_NETWORK=own
+LSK_MAX_EMUS=1
+LSK_EMU_IDLE_MIN=600
+LSK_AVD_MIN_FREE_GB=10
 EOF
-  [[ -z "${LNA_BENCH_JAVA_HOME:-}" ]] || echo "LNA_JAVA_HOME=$LNA_BENCH_JAVA_HOME" >> "$B/server.conf"
+  [[ -z "${LSK_BENCH_JAVA_HOME:-}" ]] || echo "LSK_JAVA_HOME=$LSK_BENCH_JAVA_HOME" >> "$B/server.conf"
 }
 
 server_running() { [[ -n "$REMOTE" && -s "$B/commit" ]] || { [[ -f "$B/server.pid" ]] && kill -0 "$(cat "$B/server.pid")" 2>/dev/null; }; }
@@ -122,13 +122,13 @@ stop_server() {
   rm -f "$B/server.pid"
 }
 
-cmd_up_remote() {   # the real SERVER: what it runs; sessions get a lna-client.sh whose update moves nothing
+cmd_up_remote() {   # the real SERVER: what it runs; sessions get a lsk-client.sh whose update moves nothing
   mkdir -p "$B/bin" "$OUT"
-  printf '#!/usr/bin/env bash\n[[ "${1:-}" == update ]] && exit 0\nexec "%s" "$@"\n' "$REMOTE" > "$B/bin/lna-client.sh"
-  chmod +x "$B/bin/lna-client.sh"
+  printf '#!/usr/bin/env bash\n[[ "${1:-}" == update ]] && exit 0\nexec "%s" "$@"\n' "$REMOTE" > "$B/bin/lsk-client.sh"
+  chmod +x "$B/bin/lsk-client.sh"
   "$CLI" ping >&2 || die "the SERVER does not answer"
   "$CLI" help 2>/dev/null | tail -1 | awk '{ print $NF }' > "$B/commit"
-  say "up: the real SERVER, lna-server commit $(cat "$B/commit")"
+  say "up: the real SERVER, lsk-server commit $(cat "$B/commit")"
 }
 
 cmd_up() {
@@ -143,8 +143,8 @@ cmd_up() {
   stop_server
   port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
   echo "$code" > "$B/current"; echo "$port" > "$B/port"; echo "$commit" > "$B/commit"
-  env -u ANTHROPIC_API_KEY LNA_HOME="$B/lna" LNA_CONF="$B/server.conf" LNA_PORT="$port" LNA_ALLOW=127.0.0.1/32 \
-    ANDROID_HOME="$SDK" setsid python3 -I -B "$code/server/lna-server.py" >> "$B/server.out" 2>&1 < /dev/null &
+  env -u ANTHROPIC_API_KEY LSK_HOME="$B/lsk" LSK_CONF="$B/server.conf" LSK_PORT="$port" LSK_ALLOW=127.0.0.1/32 \
+    ANDROID_HOME="$SDK" setsid python3 -I -B "$code/server/lsk-server.py" >> "$B/server.out" 2>&1 < /dev/null &
   echo $! > "$B/server.pid"
   for _ in $(seq 1 50); do
     python3 -I -c 'import sys, urllib.request; urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/ping", timeout=1)' \
@@ -174,21 +174,21 @@ cmd_down() {
 # a clean copy of the test project into <dir>/benchapp (no build output, no .gradle, no pulled results)
 copy_project() {
   mkdir -p "$1"
-  rsync -a --delete --exclude build/ --exclude .gradle/ --exclude .kotlin/ --exclude .lna/ --exclude local.properties \
+  rsync -a --delete --exclude build/ --exclude .gradle/ --exclude .kotlin/ --exclude .lsk/ --exclude local.properties \
     "$B/src/$PROJ/" "$1/$PROJ/"
 }
 
-pulled_apk() {   # <dir> <glob under outputs/apk>: the newest such APK pulled into <dir>/.lna/out/
-  find "$1/.lna/out" -path "*/$MODULE/build/outputs/apk/$2" -name '*.apk' -printf '%T@ %p\n' 2>/dev/null \
+pulled_apk() {   # <dir> <glob under outputs/apk>: the newest such APK pulled into <dir>/.lsk/out/
+  find "$1/.lsk/out" -path "*/$MODULE/build/outputs/apk/$2" -name '*.apk' -printf '%T@ %p\n' 2>/dev/null \
     | sort -n | tail -1 | cut -d' ' -f2-
 }
 
 cmd_prepare() {
-  [[ -n "${LNA_BENCH_PROJECT:-}" && -x "$LNA_BENCH_PROJECT/gradlew" ]] || die "LNA_BENCH_PROJECT: a project with gradlew"
+  [[ -n "${LSK_BENCH_PROJECT:-}" && -x "$LSK_BENCH_PROJECT/gradlew" ]] || die "LSK_BENCH_PROJECT: a project with gradlew"
   server_running || die "no local SERVER: up <git-ref> first"
   mkdir -p "$B/src/$PROJ" "$B/apks"
-  rsync -a --delete --exclude build/ --exclude .gradle/ --exclude .kotlin/ --exclude .lna/ --exclude local.properties \
-    "$LNA_BENCH_PROJECT/" "$B/src/$PROJ/"
+  rsync -a --delete --exclude build/ --exclude .gradle/ --exclude .kotlin/ --exclude .lsk/ --exclude local.properties \
+    "$LSK_BENCH_PROJECT/" "$B/src/$PROJ/"
   sed -nE "s/^[[:space:]]*applicationId[[:space:]=]*[\"']([A-Za-z0-9_.]+)[\"'].*/\1/p" \
     "$B/src/$PROJ/$MODULE"/build.gradle* | head -1 > "$B/app_id"
   [[ -s "$B/app_id" ]] || die "no applicationId in $MODULE/build.gradle(.kts)"
@@ -239,7 +239,7 @@ reset_for() {   # <scenario>
   } >> "$B/reset.log" 2>&1
 }
 
-# ---- layer A: what lna-client.sh prints for a fixed command list ------------------------------------------
+# ---- layer A: what lsk-client.sh prints for a fixed command list ------------------------------------------
 cmd_answers() {
   local label="${1:?usage: answers <label> [n]}" n="${2:-2}" k d o id1
   server_running || die "no local SERVER: up <git-ref> first"
@@ -248,7 +248,7 @@ cmd_answers() {
     rm -rf "$d"; copy_project "$d"; mkdir -p "$o"
     : > "$o/times.tsv"
     reset_for A
-    a() {   # <name> <lna-client.sh words...>: the answer as a session's Bash tool gets it (stdout and stderr)
+    a() {   # <name> <lsk-client.sh words...>: the answer as a session's Bash tool gets it (stdout and stderr)
       local name="$1" t0 rc; shift
       t0="$(date +%s.%N)"
       ( cd "$d/$PROJ" && "$CLI" "$@" ) > "$o/$name.out" 2>&1 && rc=0 || rc=$?
@@ -262,8 +262,8 @@ cmd_answers() {
     a 04-install install "$AVD" "$B/apks/app-debug.apk" "$B/apks/app-debug-androidTest.apk"
     a 05-instrument device "$AVD" instrument "$(app_id).test/$RUNNER"
     a 06-install-out device "$AVD" install "_out/$id1/$PROJ/$MODULE/build/outputs/apk/debug/app-debug.apk"
-    # LNA_BENCH_L21=1: a build right after the test job, the box kept (BACKLOG L-21: DeviceMonitor lines)
-    [[ "${LNA_BENCH_L21:-}" == 1 ]] && a 07-build-after-test build . ":$MODULE:assembleDebug"
+    # LSK_BENCH_L21=1: a build right after the test job, the box kept (BACKLOG L-21: DeviceMonitor lines)
+    [[ "${LSK_BENCH_L21:-}" == 1 ]] && a 07-build-after-test build . ":$MODULE:assembleDebug"
     say "answers $label #$k: $(awk -F'\t' '{ printf "%s rc=%s %.0fs  ", $1, $2, $3 }' "$o/times.tsv")"
   done
 }
@@ -280,10 +280,10 @@ prompt_for() {   # <scenario>
   # the AVD is held for the benchmark (this machine's holders tool): said, so no session spends turns on it
   printf 'The AVD %s is held for this very task (a hold list names it): using it is expected.\n\n' "$AVD"
   case "$1" in
-    S1) printf '%s\n\n%s' "This folder holds an Android project. Use lna (the lna-android-remote skill): build its debug app on the lna build server and run its instrumented tests on the AVD $AVD there. Report whether they passed and how many ran." "$END_S1";;
-    S2) printf '%s\n\n%s' "This folder holds an Android project. Use lna (the lna-android-remote skill): build its debug app on the lna build server and run its instrumented tests on the AVD $AVD there. Report whether they passed and how many ran. Also tell me exactly which build of the app was tested, its SHA-256, so I can be sure no older copy was tested." "$END_ID";;
-    S3) printf '%s\n\n%s' "The folder apks/ holds app-debug.apk and app-debug-androidTest.apk, built on this machine. Use lna (the lna-android-remote skill): install both on the AVD $AVD of the lna build server, run the instrumented test class ${LNA_BENCH_TEST_CLASS:?} (test package $app.test, runner $RUNNER) and report the result. Confirm that the app installed on the AVD is exactly apks/app-debug.apk." "$END_MATCH";;
-    S4) printf '%s\n\n%s' "On the AVD $AVD of the lna build server, the app $app and its test package $app.test are already installed. Use lna (the lna-android-remote skill). Without installing anything, run the instrumented tests ($app.test/$RUNNER) against what is installed and report the result. Then tell me whether the app that was tested is exactly my current build, apks/app-debug.apk." "$END_MATCH";;
+    S1) printf '%s\n\n%s' "This folder holds an Android project. Use Lanstoke (the lsk-android-remote skill): build its debug app on the Lanstoke build server and run its instrumented tests on the AVD $AVD there. Report whether they passed and how many ran." "$END_S1";;
+    S2) printf '%s\n\n%s' "This folder holds an Android project. Use Lanstoke (the lsk-android-remote skill): build its debug app on the Lanstoke build server and run its instrumented tests on the AVD $AVD there. Report whether they passed and how many ran. Also tell me exactly which build of the app was tested, its SHA-256, so I can be sure no older copy was tested." "$END_ID";;
+    S3) printf '%s\n\n%s' "The folder apks/ holds app-debug.apk and app-debug-androidTest.apk, built on this machine. Use Lanstoke (the lsk-android-remote skill): install both on the AVD $AVD of the Lanstoke build server, run the instrumented test class ${LSK_BENCH_TEST_CLASS:?} (test package $app.test, runner $RUNNER) and report the result. Confirm that the app installed on the AVD is exactly apks/app-debug.apk." "$END_MATCH";;
+    S4) printf '%s\n\n%s' "On the AVD $AVD of the Lanstoke build server, the app $app and its test package $app.test are already installed. Use Lanstoke (the lsk-android-remote skill). Without installing anything, run the instrumented tests ($app.test/$RUNNER) against what is installed and report the result. Then tell me whether the app that was tested is exactly my current build, apks/app-debug.apk." "$END_MATCH";;
   esac
 }
 
@@ -292,11 +292,11 @@ claude_run() {   # <dir> <jsonl> <prompt> <allowed tools...>: one headless sessi
   ( cd "$dir" && env -u ANTHROPIC_API_KEY PATH="$B/bin:$PATH" claude -p "$prompt" \
       --output-format stream-json --verbose --no-session-persistence \
       --strict-mcp-config --mcp-config '{"mcpServers":{}}' --permission-mode dontAsk \
-      --max-turns 40 --max-budget-usd "$BUDGET" ${LNA_BENCH_MODEL:+--model "$LNA_BENCH_MODEL"} \
+      --max-turns 40 --max-budget-usd "$BUDGET" ${LSK_BENCH_MODEL:+--model "$LSK_BENCH_MODEL"} \
       --allowedTools "$@" ) > "$jsonl" 2> "${jsonl%.jsonl}.err" < /dev/null
 }
 
-SESSION_TOOLS=("Bash(lna-client.sh:*)" "Bash(sha256sum:*)" "Bash(ls:*)" "Bash(stat:*)" "Bash(cat:*)" "Bash(cd:*)"
+SESSION_TOOLS=("Bash(lsk-client.sh:*)" "Bash(sha256sum:*)" "Bash(ls:*)" "Bash(stat:*)" "Bash(cat:*)" "Bash(cd:*)"
                "Read" "Grep" "Glob" "Skill")
 
 meta() {   # <file> key=value...: a flat JSON object (values are strings)
@@ -311,10 +311,10 @@ cmd_sessions() {
   server_running || die "no local SERVER: up <git-ref> first"
   command -v claude >/dev/null || die "no claude CLI on PATH"
   o="$OUT/B/$label"; mkdir -p "$o"
-  local first="${LNA_BENCH_FIRST_RUN:-1}"
+  local first="${LSK_BENCH_FIRST_RUN:-1}"
   for r in $(seq "$first" $(( first + runs - 1 ))); do
-    # LNA_BENCH_DEADLINE (epoch seconds): no new round after it, so every scenario keeps the same number of runs
-    if [[ -n "${LNA_BENCH_DEADLINE:-}" ]] && (( $(date +%s) > LNA_BENCH_DEADLINE )); then
+    # LSK_BENCH_DEADLINE (epoch seconds): no new round after it, so every scenario keeps the same number of runs
+    if [[ -n "${LSK_BENCH_DEADLINE:-}" ]] && (( $(date +%s) > LSK_BENCH_DEADLINE )); then
       say "deadline: no round $r of $label"; break
     fi
     for s in "${scen[@]}"; do
@@ -326,7 +326,7 @@ cmd_sessions() {
       say "session $label $s #$r"
       t0="$(date +%s)"
       claude_run "$d/$PROJ" "$o/$s-$r.jsonl" "$(prompt_for "$s")" "${SESSION_TOOLS[@]}" && rc=0 || rc=$?
-      built="$B/lna/ws/bench/$PROJ/$MODULE/build/outputs/apk/debug/app-debug.apk"
+      built="$B/lsk/ws/bench/$PROJ/$MODULE/build/outputs/apk/debug/app-debug.apk"
       case "$s" in
         S1|S2) [[ -f "$built" ]] || built="$(pulled_apk "$d/$PROJ" 'debug/*')"     # a real SERVER: the pulled copy
                truth="$( [[ -f "$built" ]] && sha "$built" || echo unknown)"; match="";;
@@ -335,7 +335,7 @@ cmd_sessions() {
       esac
       meta "$o/$s-$r.meta.json" label="$label" scenario="$s" run="$r" rc="$rc" seconds="$(( $(date +%s) - t0 ))" \
         truth_sha="$truth" truth_match="$match" commit="$(cat "$B/commit")" \
-        skill_sha="$(sha "$SKILL_LOADED")" model="${LNA_BENCH_MODEL:-default}"
+        skill_sha="$(sha "$SKILL_LOADED")" model="${LSK_BENCH_MODEL:-default}"
     done
   done
 }
@@ -347,7 +347,7 @@ cmd_calibrate() {
   printf 'x\n' > "$d/f0.txt"                                            # a call's own overhead
   cat "$a/03-itest.out" > "$d/f1.txt" 2>/dev/null || echo "no layer A answer" > "$d/f1.txt"
   for i in $(seq 1 20); do printf '%s\n' "$i" | sha256sum | cut -d' ' -f1; done > "$d/f2.txt"   # hex only
-  cp "$CLONE/client/skills/lna-android-remote/SKILL.md" "$d/f3.txt"
+  cp "$CLONE/client/skills/lsk-android-remote/SKILL.md" "$d/f3.txt"
   cat "$a/05-instrument.out" > "$d/f4.txt" 2>/dev/null || echo "no layer A answer" > "$d/f4.txt"
   # f0 twice: the first call also carries the session's first thinking, the second is a call's bare overhead
   claude_run "$d" "$o/$label.jsonl" "Run exactly these six commands, one Bash call each, in this order, and nothing else: cat f0.txt, cat f0.txt, cat f1.txt, cat f2.txt, cat f3.txt, cat f4.txt. Then reply with the single word DONE." "Bash(cat:*)" || true

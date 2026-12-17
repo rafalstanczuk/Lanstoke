@@ -1,18 +1,18 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
-"""lna-emud: runs INSIDE an AVD's own network namespace (S-3), started by lna-job through lna-netd and bwrap:
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
+"""lsk-emud: runs INSIDE an AVD's own network namespace (S-3), started by lsk-job through lsk-netd and bwrap:
 
-    lna-emud <dir> <adb> -- <emulator argv...>
+    lsk-emud <dir> <adb> -- <emulator argv...>
 
-<dir> is the AVD's run folder: lna-netd serves net.sock (its HTTP proxy) and dns.sock there.
+<dir> is the AVD's run folder: lsk-netd serves net.sock (its HTTP proxy) and dns.sock there.
 1. Starts the AVD's own adb server on <dir>/adb.sock (a UNIX socket, never TCP), without mDNS and refusing
    kill-server; the namespace has no USB devices and no other emulator, so it sees only this AVD.
 2. Relays, inside the namespace: 127.0.0.1:5037 -> adb.sock (the emulator announces itself there),
    127.0.0.1:3128 -> net.sock (the emulator's -http-proxy, which carries the guest's TCP), and DNS on
    127.0.0.53:53 -> dns.sock (the emulator's -dns-server). Nothing in the namespace reaches this host's own
    loopback or LAN: the guest's 10.0.2.2 is the namespace's loopback.
-3. Serves <dir>/ctl.sock for lna-job: one line, one of the fixed words `kill`, `finger touch <1-10>`,
+3. Serves <dir>/ctl.sock for lsk-job: one line, one of the fixed words `kill`, `finger touch <1-10>`,
    `finger remove`, run on the emulator console inside the namespace (`adb emu` reaches the console from the
    client's side, which cannot get in here); the answer is the console's reply.
 4. Writes <dir>/ready once adb.sock answers, makes <dir> read-only (so no adb client can ever start a server
@@ -151,7 +151,7 @@ def ctl_server(path, port):
                 conn.settimeout(30)
                 word = conn.makefile("rb").readline().decode(errors="replace").strip()
                 if not CTL_WORDS.fullmatch(word):
-                    conn.sendall(b"KO: not a word lna-emud takes\n")
+                    conn.sendall(b"KO: not a word lsk-emud takes\n")
                     return
                 conn.sendall((console(port, word) + "\n").encode())
             except OSError as e:
@@ -180,13 +180,13 @@ def adb_answers(path):
 
 def main(argv):
     if len(argv) < 4 or argv[2] != "--":
-        print("usage: lna-emud <dir> <adb> -- <emulator argv...>", file=sys.stderr)
+        print("usage: lsk-emud <dir> <adb> -- <emulator argv...>", file=sys.stderr)
         return 2
     d, adb, cmd = argv[0], argv[1], argv[3:]
     try:
         port = int(cmd[cmd.index("-port") + 1])
     except (ValueError, IndexError):
-        print("lna-emud: the emulator's argv has no -port N", file=sys.stderr)
+        print("lsk-emud: the emulator's argv has no -port N", file=sys.stderr)
         return 2
     sock = os.path.join(d, "adb.sock")
     tmp = d.rstrip("/") + ".tmp"                 # the adb server's log; outside <dir>, which turns read-only
@@ -200,12 +200,12 @@ def main(argv):
         if os.path.exists(sock) and adb_answers(sock):
             break
         if server.poll() is not None:
-            print(f"lna-emud: the AVD's adb server exited ({server.returncode}); see {tmp}/adb-server.log",
+            print(f"lsk-emud: the AVD's adb server exited ({server.returncode}); see {tmp}/adb-server.log",
                   file=sys.stderr, flush=True)
             return 70
         time.sleep(0.1)
     else:
-        print("lna-emud: the AVD's adb server did not answer in 10 s", file=sys.stderr, flush=True)
+        print("lsk-emud: the AVD's adb server did not answer in 10 s", file=sys.stderr, flush=True)
         server.kill()
         return 70
     tcp_relay(ADB_PORT, sock)
@@ -215,7 +215,7 @@ def main(argv):
     with open(os.path.join(d, "ready"), "w") as f:
         f.write(f"{os.getpid()}\n")
     os.chmod(d, 0o500)
-    print(f"{time.strftime('%F %T')} lna-emud: adb server on {sock}, relays up; starting the emulator", flush=True)
+    print(f"{time.strftime('%F %T')} lsk-emud: adb server on {sock}, relays up; starting the emulator", flush=True)
     emu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
     rc = emu.wait()
     server.terminate()
@@ -223,7 +223,7 @@ def main(argv):
         server.wait(timeout=10)
     except subprocess.TimeoutExpired:
         server.kill()
-    print(f"{time.strftime('%F %T')} lna-emud: the emulator exited {rc}", flush=True)
+    print(f"{time.strftime('%F %T')} lsk-emud: the emulator exited {rc}", flush=True)
     return rc if rc >= 0 else 128 - rc
 
 

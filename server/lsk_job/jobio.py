@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """A job's input and output: Refuse, say/out/tee, the job record and log (job_start, job_end), run(), APK hashes."""
 import errno
 import hashlib
@@ -64,7 +64,7 @@ def project_dir(name):
         raise Refuse("bad project name")
     d = settings.WS / name
     if not (d.is_dir() and (d / "gradlew").is_file()):
-        raise Refuse(f"project '{name}' not in your workspace (push it first: lna-client.sh push <dir> {name})")
+        raise Refuse(f"project '{name}' not in your workspace (push it first: lsk-client.sh push <dir> {name})")
     return d
 
 
@@ -84,7 +84,7 @@ LOGF = None
 
 # ----------------------------------------------------------------- where the box can plant links (S-1, S-4)
 # Code in a peer's box can write its workspace (_out included), its box folder and its /tmp, and put a link at any
-# part of a path there; lna-job runs as the SERVER's user and sees the whole host. So lna-job reads and writes there
+# part of a path there; lsk-job runs as the SERVER's user and sees the whole host. So lsk-job reads and writes there
 # following no link: each folder is opened from the one before it with O_NOFOLLOW; where it writes, a link or a file
 # where a folder belongs is replaced by a folder, and a file is written by tmp + rename.
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -98,7 +98,7 @@ def open_dir(name, dir_fd, mode=0o755):
     except FileNotFoundError:
         pass
     except OSError as e:
-        if e.errno not in (errno.ELOOP, errno.ENOTDIR):  # a link or a file: not lna's folder
+        if e.errno not in (errno.ELOOP, errno.ENOTDIR):  # a link or a file: not Lanstoke's folder
             raise
         os.unlink(name, dir_fd=dir_fd)
     try:
@@ -124,7 +124,7 @@ def walk_dirs(top_fd, parts, mode=0o755):
 
 def open_tmp(dir_fd, name, mode):
     """(name, fd) of a new file beside <name>, renamed over it once written."""
-    tmp = f".lna-{os.getpid()}.tmp"                  # short: a long report name must still fit
+    tmp = f".lsk-{os.getpid()}.tmp"                  # short: a long report name must still fit
     try:
         os.unlink(tmp, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -133,7 +133,7 @@ def open_tmp(dir_fd, name, mode):
 
 
 def write_under(top, rel, data, dir_mode=0o755, mode=0o644):
-    """Write <top>/<rel> (top: a folder of lna's, or an fd of one; rel's folders may be the box's): text or bytes,
+    """Write <top>/<rel> (top: a folder of Lanstoke's, or an fd of one; rel's folders may be the box's): text or bytes,
     following no link in rel."""
     parts = Path(rel).parts
     top_fd = top if isinstance(top, int) else os.open(top, DIR_FLAGS)
@@ -232,7 +232,7 @@ def out_copy(src, rel, root=None, want_hash=False):
 
 
 def out_move(src, rel):
-    """Move a regular file of a folder of lna's own to _out/<id>/<rel>, following no link there (a copy when the
+    """Move a regular file of a folder of Lanstoke's own to _out/<id>/<rel>, following no link there (a copy when the
     two are on different file systems)."""
     if not stat.S_ISREG(os.lstat(src).st_mode):
         return
@@ -268,7 +268,7 @@ def job_end(verdict, summary):
         f.write_text(json.dumps(d))
     try:                                                   # into the job's log as well: log <id> shows the end
         say(f"RESULT {JOB_ID} {verdict} {summary}")
-        say(f"detail: results in workspace _out/{JOB_ID}/  (lna-client.sh pull _out/{JOB_ID} <local-dir>)")
+        say(f"detail: results in workspace _out/{JOB_ID}/  (lsk-client.sh pull _out/{JOB_ID} <local-dir>)")
     finally:
         if LOGF and not LOGF.closed:
             LOGF.close()

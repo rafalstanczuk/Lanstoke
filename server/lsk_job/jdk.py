@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """The JDKs the box sees and the one Gradle's launcher runs on."""
 import os
 import re
@@ -31,18 +31,18 @@ def mount_refusal(d):
     d, home = Path(os.path.realpath(d)), Path(os.path.realpath(settings.HOME))
     if home.is_relative_to(d):
         return f"{d} holds {home}"
-    for secret in (home / ".ssh", Path(os.path.realpath(settings.LNA)), home / ".gnupg"):
+    for secret in (home / ".ssh", Path(os.path.realpath(settings.LSK)), home / ".gnupg"):
         if d.is_relative_to(secret) or secret.is_relative_to(d):
             return f"{d} is or holds {secret}"
     return ""
 
 
 def java_home():
-    """The JDK Gradle's launcher runs on in the box, its real path: LNA_JAVA_HOME from lna.local.conf, else
+    """The JDK Gradle's launcher runs on in the box, its real path: LSK_JAVA_HOME from lsk.local.conf, else
     the one /usr/bin/java belongs to. Refused with words when it is not usable or not safe to mount."""
-    p = settings.CONF["LNA_JAVA_HOME"].strip()
+    p = settings.CONF["LSK_JAVA_HOME"].strip()
     d = Path(os.path.realpath(os.path.expanduser(p))) if p else Path(os.path.realpath("/usr/bin/java")).parent.parent
-    where = f"LNA_JAVA_HOME={p} in lna.local.conf" if p else "/usr/bin/java"
+    where = f"LSK_JAVA_HOME={p} in lsk.local.conf" if p else "/usr/bin/java"
     if not os.access(d / "bin" / "java", os.X_OK):
         raise jobio.Refuse(f"no JDK for Gradle on {settings.HOST}: {where} gives {d}, which has no bin/java. {settings.HOST}'s user runs "
                      f"server/install.sh, which finds one (JAVA_HOME, /usr/lib/jvm) or installs it")

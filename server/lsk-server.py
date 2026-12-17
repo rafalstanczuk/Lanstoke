@@ -1,37 +1,37 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
-"""lna-server: LAN job server for this host (LocalNetworkAndroidAgents).
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
+"""lsk-server: LAN job server for this host (Lanstoke).
 
 Default transport is SSH: peers log in with a pinned key whose forced
-command is ./lna-ssh-gate, which forwards to this server on 127.0.0.1.
-Direct LAN HTTP is opt-in (LNA_BIND=0.0.0.0 in lna.local.conf).
+command is ./lsk-ssh-gate, which forwards to this server on 127.0.0.1.
+Direct LAN HTTP is opt-in (LSK_BIND=0.0.0.0 in lsk.local.conf).
 
-Runs ONLY the jobs of ./lna-job (gradle, test, avd, device, sdk, ...; see
-`lna-job help`). Request words are passed as argv; nothing runs in a shell.
-The peer name (workspace, ownership) comes from lna-ssh-gate, i.e. from the
+Runs ONLY the jobs of ./lsk-job (gradle, test, avd, device, sdk, ...; see
+`lsk-job help`). Request words are passed as argv; nothing runs in a shell.
+The peer name (workspace, ownership) comes from lsk-ssh-gate, i.e. from the
 authorized_keys line; direct HTTP callers get peer "http-<ip>".
-A reaper thread runs `lna-job reap` every minute (idle emulators, old logs).
+A reaper thread runs `lsk-job reap` every minute (idle emulators, old logs).
 
 Commands and queries (P-1 in BACKLOG.md):
   * A query (ping, help, status, projects, jobs, log, avd list|images|log, sdk list) only reads: its
-    output is streamed straight from lna-job's pipe. A CLIENT that goes away closes that pipe.
+    output is streamed straight from lsk-job's pipe. A CLIENT that goes away closes that pipe.
   * A command (everything else: gradle, test, avd start, device ..., box stop, ...) writes its output
-    to its own event file, ~/lna/events/<stream-id>.log, never to a socket or a pipe: a CLIENT that
+    to its own event file, ~/lsk/events/<stream-id>.log, never to a socket or a pipe: a CLIENT that
     goes away, a dead link or a restart of this server never blocks it. The answer follows that file.
-    With the header X-LNA-Stream: 1 (lna-ssh-gate sets it for a leading word "stream"), the answer
+    With the header X-LSK-Stream: 1 (lsk-ssh-gate sets it for a leading word "stream"), the answer
     starts with "STREAM <stream-id>" and ends with "END <stream-id> exit=<n|unknown>"; a CLIENT whose
     connection dropped asks for the rest with the query "events <stream-id> from=<bytes it has>".
 
   GET  /ping                      -> PONG (no token needed; reveals nothing)
-  GET  /status                    -> lna-job status          (token)
+  GET  /status                    -> lsk-job status          (token)
   POST /job   {"job": "...", "args": ["..", ".."]}  -> streamed output (token)
 
-Auth:  header  "Authorization: Bearer <token>"  (token in ~/lna/server.token)
-Peers: only addresses in LNA_ALLOW (lna-server.sh: this host's LAN /24 and 127.0.0.1).
-Logs:  ~/lna/logs/server.log  (every request, caller, job, exit code)
+Auth:  header  "Authorization: Bearer <token>"  (token in ~/lsk/server.token)
+Peers: only addresses in LSK_ALLOW (lsk-server.sh: this host's LAN /24 and 127.0.0.1).
+Logs:  ~/lsk/logs/server.log  (every request, caller, job, exit code)
 
-Started/stopped by lna-server.sh. Stdlib only.
+Started/stopped by lsk-server.sh. Stdlib only.
 """
 import hmac
 import ipaddress
@@ -51,15 +51,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-LNA_JOB = str(HERE / "lna-job")
-LNA_HOME = Path(os.environ.get("LNA_HOME", Path.home() / "lna"))
-TOKEN_FILE = LNA_HOME / "server.token"
-LOG_FILE = LNA_HOME / "logs" / "server.log"
-EVENTS = LNA_HOME / "events"
-BIND = os.environ.get("LNA_BIND", "127.0.0.1")
-PORT = int(os.environ.get("LNA_PORT", "8765"))
+LSK_JOB = str(HERE / "lsk-job")
+LSK_HOME = Path(os.environ.get("LSK_HOME", Path.home() / "lsk"))
+TOKEN_FILE = LSK_HOME / "server.token"
+LOG_FILE = LSK_HOME / "logs" / "server.log"
+EVENTS = LSK_HOME / "events"
+BIND = os.environ.get("LSK_BIND", "127.0.0.1")
+PORT = int(os.environ.get("LSK_PORT", "8765"))
 ALLOW = [ipaddress.ip_network(n.strip()) for n in
-         os.environ.get("LNA_ALLOW", "127.0.0.1/32").split(",") if n.strip()]   # lna-server.sh sets it
+         os.environ.get("LSK_ALLOW", "127.0.0.1/32").split(",") if n.strip()]   # lsk-server.sh sets it
 JOBS = {"ping", "status", "help", "projects", "gradle", "test", "avd", "device", "box",
         "jobs", "log", "cancel", "clean", "remove", "sdk", "events", "update"}
 QUERY_JOBS = {"ping", "help", "status", "projects", "jobs", "log"}
@@ -69,24 +69,24 @@ SID_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-r[0-9a-f]{6}$")
 FROM_RE = re.compile(r"^from=[0-9]{1,15}$")
 MAX_BODY = 16384
 # A CLIENT that takes nothing for this long is gone (a dead link): its answer stops, the job does not.
-WRITE_TIMEOUT = float(os.environ.get("LNA_WRITE_TIMEOUT", "120"))
+WRITE_TIMEOUT = float(os.environ.get("LSK_WRITE_TIMEOUT", "120"))
 EVENTS_KEEP_S = 3 * 86400
 
-(LNA_HOME / "logs").mkdir(parents=True, exist_ok=True)
+(LSK_HOME / "logs").mkdir(parents=True, exist_ok=True)
 logging.basicConfig(filename=LOG_FILE, level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("lna")
+log = logging.getLogger("lsk")
 ERR_FILE = LOG_FILE.parent / "errors.log"
 
 
 def elog(kind, msg, detail=""):
-    """One entry in logs/errors.log (lna-job and lna-ssh-gate write there too), so the SERVER's user can
+    """One entry in logs/errors.log (lsk-job and lsk-ssh-gate write there too), so the SERVER's user can
     find every refusal, failure and crash later. Never raises."""
     try:
         if ERR_FILE.exists() and ERR_FILE.stat().st_size > 5 * 2**20:
             os.replace(ERR_FILE, ERR_FILE.with_name("errors.log.1"))
         with open(ERR_FILE, "a") as f:
-            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} lna-server {kind}: {' | '.join(str(msg).splitlines())}\n"
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} lsk-server {kind}: {' | '.join(str(msg).splitlines())}\n"
                     + "".join(f"    {line}\n" for line in str(detail).splitlines()[-60:]))
     except OSError:
         pass
@@ -108,7 +108,7 @@ TOKEN = load_token()
 
 
 def is_query(words):
-    """A job that only reads: streamed straight from lna-job's pipe, never given an event file."""
+    """A job that only reads: streamed straight from lsk-job's pipe, never given an event file."""
     j, a = words[0], words[1:]
     return (j in QUERY_JOBS or (j == "avd" and a[:1] in (["list"], ["images"], ["log"]))
             or (j == "sdk" and a[:1] == ["list"]))
@@ -177,7 +177,7 @@ def reap_events():
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "lna-server/1"
+    server_version = "lsk-server/1"
     sys_version = ""
 
     def log_message(self, format, *args):  # noqa: A002 - route http.server noise to our log
@@ -217,13 +217,13 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _who(self):
-        """(caller, peer): the peer from lna-ssh-gate's headers (127.0.0.1 only), else http-<ip>."""
+        """(caller, peer): the peer from lsk-ssh-gate's headers (127.0.0.1 only), else http-<ip>."""
         caller = f"http:{self.client_address[0]}"
         peer = f"http-{self.client_address[0]}"
-        via = self.headers.get("X-LNA-Via", "")
+        via = self.headers.get("X-LSK-Via", "")
         if self.client_address[0] == "127.0.0.1" and re.match(r"^ssh:[0-9a-fA-F.:]{1,45}$", via):
-            caller = via                      # forwarded by lna-ssh-gate
-            p = self.headers.get("X-LNA-Peer", "")
+            caller = via                      # forwarded by lsk-ssh-gate
+            p = self.headers.get("X-LSK-Peer", "")
             if PEER_RE.match(p):
                 peer = p
         return f"{peer}@{caller}", peer
@@ -232,12 +232,12 @@ class Handler(BaseHTTPRequestHandler):
         caller, peer = self._who()
         if words[0] == "events":
             return self._events(words[1:], caller, peer)
-        env = dict(os.environ, LNA_WHO=caller, LNA_PEER=peer)
+        env = dict(os.environ, LSK_WHO=caller, LSK_PEER=peer)
         if not is_query(words):
             return self._command(words, caller, peer, env)
         log.info("JOB start %s %s", caller, " ".join(words))
         self._start_stream()
-        proc = subprocess.Popen([LNA_JOB, *words], stdout=subprocess.PIPE,
+        proc = subprocess.Popen([LSK_JOB, *words], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 env=env, cwd=str(HERE), start_new_session=True)
         assert proc.stdout is not None
@@ -249,7 +249,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
         except OSError:                       # the CLIENT went away (broken pipe, reset, write timeout)
             log.warning("JOB client %s went away; job keeps running to its own cap", caller)
-            # Close the read end: the job's next write gets EPIPE and lna-job goes on into its log.
+            # Close the read end: the job's next write gets EPIPE and lsk-job goes on into its log.
             # Left open, the pipe fills (about 64 KB) and the job blocks on it (P-1).
             proc.stdout.close()
         rc = proc.wait()
@@ -258,12 +258,12 @@ class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def _ended(caller, words, rc, last):
         log.info("JOB end   %s %s rc=%s last=%r", caller, " ".join(words), rc, last[:200])
-        if rc < 0 or rc > 3 and rc != 130:      # lna-job logs its own exits 1-3 and 130; not a kill or a crash
-            elog("JOB", f"{caller} {' '.join(words)[:300]}: lna-job ended with rc={rc} "
+        if rc < 0 or rc > 3 and rc != 130:      # lsk-job logs its own exits 1-3 and 130; not a kill or a crash
+            elog("JOB", f"{caller} {' '.join(words)[:300]}: lsk-job ended with rc={rc} "
                         f"({'killed by signal ' + str(-rc) if rc < 0 else 'unexpected exit'}); last line {last[:200]!r}")
 
     def _command(self, words, caller, peer, env):
-        """Start lna-job with its own event file as stdout, then follow that file."""
+        """Start lsk-job with its own event file as stdout, then follow that file."""
         EVENTS.mkdir(mode=0o700, parents=True, exist_ok=True)
         sid = f"{time.strftime('%Y%m%d-%H%M%S')}-r{secrets.token_hex(3)}"
         head = f"STREAM {sid}\n".encode()
@@ -271,12 +271,12 @@ class Handler(BaseHTTPRequestHandler):
         fd = os.open(evf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
         try:
             os.write(fd, head)
-            proc = subprocess.Popen([LNA_JOB, *words], stdout=fd, stderr=subprocess.STDOUT,
+            proc = subprocess.Popen([LSK_JOB, *words], stdout=fd, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, env=env, cwd=str(HERE), start_new_session=True)
         except OSError as e:
             evf.unlink(missing_ok=True)
-            elog("ERROR", f"{caller} {' '.join(words)[:300]}: could not start lna-job: {e!r}")
-            return self._reply(500, f"ERROR lna-server could not start lna-job: {e}")
+            elog("ERROR", f"{caller} {' '.join(words)[:300]}: could not start lsk-job: {e!r}")
+            return self._reply(500, f"ERROR lsk-server could not start lsk-job: {e}")
         finally:
             os.close(fd)
         DONE[sid] = threading.Event()
@@ -288,7 +288,7 @@ class Handler(BaseHTTPRequestHandler):
         self._follow(sid, 0 if self._streams() else len(head), self._streams())
 
     def _streams(self):
-        return self.headers.get("X-LNA-Stream", "") == "1"
+        return self.headers.get("X-LSK-Stream") == "1"
 
     @classmethod
     def _wait(cls, sid, proc, caller, words):
@@ -381,11 +381,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def reaper():
-    env = dict(os.environ, LNA_PEER="_system", LNA_WHO="reaper")
+    env = dict(os.environ, LSK_PEER="_system", LSK_WHO="reaper")
     while True:
         time.sleep(60)
         try:
-            r = subprocess.run([LNA_JOB, "reap"], env=env, capture_output=True, text=True, timeout=300)
+            r = subprocess.run([LSK_JOB, "reap"], env=env, capture_output=True, text=True, timeout=300)
             for line in (r.stdout + r.stderr).splitlines():
                 log.info("REAP %s", line)
             reap_events()
@@ -420,7 +420,7 @@ def main():
     srv = LoggedServer((BIND, PORT), Handler)
     srv.daemon_threads = True
     log.info("listening on %s:%s allow=%s", BIND, PORT, ",".join(map(str, ALLOW)))
-    print(f"lna-server listening on {BIND}:{PORT}", flush=True)
+    print(f"lsk-server listening on {BIND}:{PORT}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

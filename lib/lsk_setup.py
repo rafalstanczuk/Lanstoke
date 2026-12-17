@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
-"""lna_setup: set up, update, check and clean an lna SERVER or CLIENT.
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
+"""lsk_setup: set up, update, check and clean a Lanstoke SERVER or CLIENT.
 
 Run it through server/install.sh or client/install.sh:
   <side>/install.sh [install]    set up or repair this machine; asks before every change
@@ -15,13 +15,14 @@ Run it through server/install.sh or client/install.sh:
 
 Every line starts with SERVER or CLIENT. Questions are read from the terminal (/dev/tty), never
 from stdin: accepting a CLIENT key, changing sshd or cleaning up needs a person at this machine.
-Settings go to <repo>/lna.local.conf (KEY=VALUE, never executed, not committed).
+Settings go to <repo>/lsk.local.conf (KEY=VALUE, never executed, not committed).
 """
 import argparse
 import base64
 import fcntl
 import grp
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -35,12 +36,15 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 HOME = Path.home()
-CONF = Path(os.environ.get("LNA_CONF") or REPO / "lna.local.conf")
+CONF = Path(os.environ.get("LSK_CONF") or REPO / "lsk.local.conf")
+OLD_CONF = REPO / "lna.local.conf"          # from lna: the settings file's name before the rename
+if not os.environ.get("LSK_CONF") and OLD_CONF.is_file() and not CONF.exists():
+    CONF = OLD_CONF                         # read (check) until migrate_conf() moves it
 SIDE = "SERVER"
 PROBLEMS = []
 WARNINGS = []
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
-RESERVED = {"local"}          # lna-job's name for the SERVER's own user (it may stop any AVD): never a CLIENT's
+RESERVED = {"local"}          # lsk-job's name for the SERVER's own user (it may stop any AVD): never a CLIENT's
 
 
 def client_name_ok(name):
@@ -49,7 +53,7 @@ BRIDGE = re.compile(r"^(virbr|docker|br-|veth|vboxnet|vmnet|lxcbr|lxdbr|podman|c
 
 
 # ------------------------------------------------------------------ output and questions
-TRANSCRIPT = None      # every line of a run also goes here: SERVER ~/lna/logs/install.log, CLIENT ~/.cache/lna/
+TRANSCRIPT = None      # every line of a run also goes here: SERVER ~/lsk/logs/install.log, CLIENT ~/.cache/lsk/
 
 
 def log_line(line):
@@ -116,20 +120,22 @@ def run(argv, **kw):
         return subprocess.CompletedProcess(argv, 127, "", str(e))
 
 
-# ------------------------------------------------------------------ lna.local.conf
-CONF_HEADER = ["# This machine's lna setup, written by server/install.sh and client/install.sh.",
+# ------------------------------------------------------------------ lsk.local.conf
+CONF_HEADER = ["# This machine's Lanstoke setup, written by server/install.sh and client/install.sh.",
                "# KEY=VALUE lines, never executed; no comment after a value. Not committed (.gitignore)."]
 
 
 def read_conf(path=None):
-    """Keys in any case, kept UPPER; when one is set twice, the last line wins (as lna-job reads it)."""
+    """Keys in any case, kept UPPER; when one is set twice, the last line wins (as lsk-job reads it)."""
     out = {}
     try:
         for line in Path(path or CONF).read_text().splitlines():
             k, sep, v = line.partition("=")
             k, v = k.strip(), v.strip()
             if sep and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
-                out[k.upper()] = str(HOME / v[2:]) if v.startswith("~/") else v
+                k = k.upper()
+                k = "LSK_" + k[4:] if k.startswith("LNA_") else k      # from lna: a key not moved yet
+                out[k] = str(HOME / v[2:]) if v.startswith("~/") else v
     except OSError:
         pass
     return out
@@ -210,12 +216,12 @@ INSTALL = {"apt-get": ["apt-get", "install", "-y"], "dnf": ["dnf", "install", "-
 
 
 def which(tool):
-    if tool == "rrsync":                       # lna-ssh-gate runs exactly this path
+    if tool == "rrsync":                       # lsk-ssh-gate runs exactly this path
         return "/usr/bin/rrsync" if os.access("/usr/bin/rrsync", os.X_OK) else None
     return shutil.which(tool) or shutil.which(tool, path="/usr/sbin:/sbin")
 
 
-JAVA = os.environ.get("LNA_SETUP_JAVA", "/usr/bin/java")   # its JDK is one server_java considers
+JAVA = os.environ.get("LSK_SETUP_JAVA", "/usr/bin/java")   # its JDK is one server_java considers
 
 
 def pkg_manager():
@@ -224,7 +230,7 @@ def pkg_manager():
 
 def ensure_tools(tools, mode, why):
     """Check the tools; in install mode offer to install what is missing, then check again."""
-    tools = tools + [t for t in os.environ.get("LNA_SETUP_EXTRA_TOOLS", "").split() if t]   # tests
+    tools = tools + [t for t in os.environ.get("LSK_SETUP_EXTRA_TOOLS", "").split() if t]   # tests
     missing = [t for t in tools if not which(t)]
     if not missing:
         ok(f"tools: {' '.join(tools)}")
@@ -278,10 +284,11 @@ def git_update(after_args):
         return 1
     after = run(["git", "-C", REPO, "rev-parse", "HEAD"]).stdout.strip()
     (ok if before == after else did)(f"this clone is at {git_head()}" + ("" if before == after else f" (was {before[:7]})"))
-    args = [sys.executable, "-I", __file__, SIDE.lower(), "install", *after_args]
+    script = REPO / SIDE.lower() / "install.sh"
+    args = [str(script), "install", *after_args]
     if before != after:
         args.append("--code-changed")
-    os.execv(sys.executable, args)
+    os.execv(script, args)
 
 
 def summary(ready_msg):
@@ -294,22 +301,25 @@ def summary(ready_msg):
 
 # ================================================================== SERVER
 HOLD = HOME / ".claude" / "tools" / "holders" / "hold"
-HOLD_MARK = HOLD.with_name(".installed-by-lna")
+HOLD_MARK = HOLD.with_name(".installed-by-lsk")
 HOLD_SRC = REPO / "server" / "tools" / "hold"
 DROPIN = Path("/etc/ssh/sshd_config.d/00-no-password.conf")
 DROPIN_TEXT = "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
-GATE = REPO / "server" / "lna-ssh-gate"
+GATE = REPO / "server" / "lsk-ssh-gate"
 AK = HOME / ".ssh" / "authorized_keys"
-GATE_RE = re.compile(r'^command="(?P<gate>\S*lna-ssh-gate) (?P<name>[A-Za-z0-9._-]+)",restrict,from="(?P<frm>[^"]*)" '
+GATE_RE = re.compile(r'^command="(?P<gate>\S*l(?:sk|na)-ssh-gate) (?P<name>[A-Za-z0-9._-]+)",restrict,from="(?P<frm>[^"]*)" '
                      r'(?P<kt>\S+) (?P<kb>\S+)(?: (?P<comment>.*))?$')
 
 
-def lna_home(conf):
-    return Path(os.environ.get("LNA_HOME") or conf.get("LNA_HOME") or HOME / "lna")
+def lsk_home(conf):
+    """LSK_HOME; else ~/lsk; else ~/lna while only that exists (from lna: migrate_home moves it; nothing but the
+    installers reads ~/lna)."""
+    default = HOME / "lna" if (HOME / "lna").is_dir() and not (HOME / "lsk").exists() else HOME / "lsk"
+    return Path(os.environ.get("LSK_HOME") or conf.get("LSK_HOME") or default)
 
 
 def host_key_file():
-    return Path(os.environ.get("LNA_HOST_KEY", "/etc/ssh/ssh_host_ed25519_key.pub"))
+    return Path(os.environ.get("LSK_HOST_KEY", "/etc/ssh/ssh_host_ed25519_key.pub"))
 
 
 def this_host():
@@ -318,8 +328,8 @@ def this_host():
 
 
 def allowed_subnets(conf):
-    """Where CLIENT keys may connect from: LNA_ALLOW, else this machine's LAN /24s (never loopback)."""
-    nets = os.environ.get("LNA_ALLOW") or conf.get("LNA_ALLOW") or lan_subnets()
+    """Where CLIENT keys may connect from: LSK_ALLOW, else this machine's LAN /24s (never loopback)."""
+    nets = os.environ.get("LSK_ALLOW") or conf.get("LSK_ALLOW") or lan_subnets()
     return ",".join(n for n in nets.split(",") if n and not n.startswith("127."))
 
 
@@ -328,7 +338,7 @@ def same_path(a, b):
 
 
 def gate_line(name, kt, kb, frm):
-    return f'command="{GATE} {name}",restrict,from="{frm}" {kt} {kb} lna:{name}\n'
+    return f'command="{GATE} {name}",restrict,from="{frm}" {kt} {kb} lsk:{name}\n'
 
 
 def ak_read():
@@ -350,7 +360,7 @@ def ak_write(lines):
         fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as f:
             f.write(AK.read_bytes())
-    tmp = AK.with_name("authorized_keys.lna-tmp")
+    tmp = AK.with_name("authorized_keys.lsk-tmp")
     tmp.write_text("".join(line if line.endswith("\n") else line + "\n" for line in lines))
     os.chmod(tmp, 0o600)
     os.replace(tmp, AK)
@@ -425,11 +435,11 @@ def server_tools(mode):
                   "jq", "pgrep", "ip"], mode, "the server, its sandbox and the local-use check need them")
 
 
-JVM_DIR = Path(os.environ.get("LNA_SETUP_JVM_DIR", "/usr/lib/jvm"))   # tests move it
-# where lna-job looks for JDKs: the box mounts /usr and /opt read-only (tests: only JVM_DIR)
-JDK_ROOTS = [JVM_DIR] if os.environ.get("LNA_SETUP_JVM_DIR") else \
+JVM_DIR = Path(os.environ.get("LSK_SETUP_JVM_DIR", "/usr/lib/jvm"))   # tests move it
+# where lsk-job looks for JDKs: the box mounts /usr and /opt read-only (tests: only JVM_DIR)
+JDK_ROOTS = [JVM_DIR] if os.environ.get("LSK_SETUP_JVM_DIR") else \
     [Path(p) for p in ("/usr/lib/jvm", "/usr/lib64/jvm", "/usr/java", "/opt")]
-BOX_RO = tuple(os.environ.get("LNA_SETUP_BOX_RO", "/usr/ /opt/").split())   # tests widen it
+BOX_RO = tuple(os.environ.get("LSK_SETUP_BOX_RO", "/usr/ /opt/").split())   # tests widen it
 JDK_PKG = {"apt-get": "openjdk-{}-jdk-headless", "dnf": "java-{}-openjdk-devel", "zypper": "java-{}-openjdk-devel",
            "pacman": "jdk{}-openjdk"}
 JDKS_OFFERED = (17, 21)
@@ -454,7 +464,7 @@ def jdk_ok(d):
 
 def root_jdks():
     """{real path: major} of the JDKs (bin/javac and a release file) under /usr/lib/jvm, /opt and the like:
-    the ones lna-job lists for the Gradle toolchains in each box."""
+    the ones lsk-job lists for the Gradle toolchains in each box."""
     found = {}
     for root in JDK_ROOTS:
         try:
@@ -471,7 +481,7 @@ def root_jdks():
 
 
 def jdk_majors(java_home=""):
-    """Majors of the JDKs the box sees: those under the roots and the one Gradle runs on (LNA_JAVA_HOME)."""
+    """Majors of the JDKs the box sees: those under the roots and the one Gradle runs on (LSK_JAVA_HOME)."""
     have = set(root_jdks().values())
     if java_home and (Path(java_home) / "bin" / "javac").is_file() and jdk_release_major(java_home):
         have.add(jdk_release_major(java_home))
@@ -487,7 +497,7 @@ def mount_refusal(d, conf):
     d, home = Path(os.path.realpath(d)), Path(os.path.realpath(HOME))
     if home.is_relative_to(d):
         return f"{d} holds {home}"
-    for secret in (home / ".ssh", Path(os.path.realpath(lna_home(conf))), home / ".gnupg"):
+    for secret in (home / ".ssh", Path(os.path.realpath(lsk_home(conf))), home / ".gnupg"):
         if d.is_relative_to(secret) or secret.is_relative_to(d):
             return f"{d} is or holds {secret}"
     return ""
@@ -500,12 +510,12 @@ def java_of(java):
 
 
 def server_java(mode, conf, reconfigure):
-    """The JDK (17 or newer) Gradle's launcher runs on in each CLIENT's box, saved as LNA_JAVA_HOME. Looked
+    """The JDK (17 or newer) Gradle's launcher runs on in each CLIENT's box, saved as LSK_JAVA_HOME. Looked
     for in this order: the one saved, JAVA_HOME, /usr/bin/java's, then the oldest 17+ under /usr/lib/jvm and
     /opt (Gradle before 8.5 does not start on Java 21). One outside /usr and /opt is used only after a y:
     the box then mounts that one folder read-only. Toolchains still get every JDK the box sees."""
-    saved = "" if reconfigure else conf.get("LNA_JAVA_HOME", "")
-    cands = [(saved, f"LNA_JAVA_HOME in {CONF.name}")] if saved else []
+    saved = "" if reconfigure else conf.get("LSK_JAVA_HOME", "")
+    cands = [(saved, f"LSK_JAVA_HOME in {CONF.name}")] if saved else []
     if os.environ.get("JAVA_HOME"):
         cands.append((os.environ["JAVA_HOME"], "JAVA_HOME"))
     if os.path.exists(JAVA):
@@ -543,7 +553,7 @@ def server_java(mode, conf, reconfigure):
                            f"/opt: the box mounts this one folder read-only", default_yes=True):
                 continue
         ok(f"Gradle in the box runs on {desc}" + ("; the box mounts it read-only" if mounted else "")
-           + ("" if p == saved else ("; saved as LNA_JAVA_HOME" if mode != "check" else "; install saves it")))
+           + ("" if p == saved else ("; saved as LSK_JAVA_HOME" if mode != "check" else "; install saves it")))
         return str(real)
     pm = pkg_manager()
     cmd = ["sudo"] + INSTALL[pm] + [JDK_PKG[pm].format(17)] if pm in JDK_PKG else []
@@ -590,7 +600,7 @@ def server_jdks(mode, java_home=""):
         did(f"installed JDK {' '.join(map(str, want))}")
 
 
-KVM_DEV = Path(os.environ.get("LNA_SETUP_KVM_DEV", "/dev/kvm"))     # tests move it
+KVM_DEV = Path(os.environ.get("LSK_SETUP_KVM_DEV", "/dev/kvm"))     # tests move it
 
 
 def server_kvm(mode, sdk):
@@ -603,7 +613,7 @@ def server_kvm(mode, sdk):
              f"in the BIOS/UEFI setup and reboot; builds work without it")
         return
     try:
-        group = os.environ.get("LNA_SETUP_KVM_GROUP") or grp.getgrgid(KVM_DEV.stat().st_gid).gr_name
+        group = os.environ.get("LSK_SETUP_KVM_GROUP") or grp.getgrgid(KVM_DEV.stat().st_gid).gr_name
     except (KeyError, OSError):
         group = "kvm"
     try:
@@ -618,10 +628,10 @@ def server_kvm(mode, sdk):
         return
     if listed:
         warn(f"KVM: {user} is in group {group}, but this login started before that: log in again (or reboot), "
-             f"then server/lna-server.sh restart, so the emulators lna starts can use {KVM_DEV}")
+             f"then server/lsk-server.sh restart, so the emulators Lanstoke starts can use {KVM_DEV}")
         return
     fix = ["sudo", "usermod", "-aG", group, user]
-    what = (f"KVM: {KVM_DEV} works now only through this desktop login's own access, which ends with it: an lna "
+    what = (f"KVM: {KVM_DEV} works now only through this desktop login's own access, which ends with it: a Lanstoke "
             f"server started over SSH, or after you log out, cannot start emulators" if usable else
             f"KVM: {KVM_DEV} is not usable by {user}: emulators cannot start") \
         + f". Usually that means the account is not in the {group} group"
@@ -632,8 +642,8 @@ def server_kvm(mode, sdk):
         warn(f"{what}; later: {' '.join(fix)}, then log in again")
         return
     if subprocess.run(fix).returncode == 0:
-        did(f"added {user} to group {group}: log in again (or reboot), then server/lna-server.sh restart, so the "
-            f"emulators lna starts can use {KVM_DEV}")
+        did(f"added {user} to group {group}: log in again (or reboot), then server/lsk-server.sh restart, so the "
+            f"emulators Lanstoke starts can use {KVM_DEV}")
     else:
         warn(f"{' '.join(fix)} failed; run it by hand, then log in again")
 
@@ -718,9 +728,9 @@ def server_android(mode, conf, reconfigure):
 
 
 def server_hold(mode, conf):
-    path = conf.get("LNA_HOLD", str(HOLD))
+    path = conf.get("LSK_HOLD", str(HOLD))
     if path.strip().lower() == "off":
-        ok("local-use check: turned off (LNA_HOLD=off)")
+        ok("local-use check: turned off (LSK_HOLD=off)")
         return
     p = Path(path)
     if os.access(p, os.X_OK):
@@ -731,14 +741,14 @@ def server_hold(mode, conf):
         warn(f"local-use check: no holders tool at {p}; install puts the repo's copy there")
         return
     if p != HOLD:
-        fail(f"local-use check: LNA_HOLD={p} is not an executable file")
+        fail(f"local-use check: LSK_HOLD={p} is not an executable file")
         return
     if confirm(f"install the holders tool to {HOLD} (CLIENT jobs then wait for this SERVER's own use)?",
                default_yes=True):
         HOLD.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(HOLD_SRC, HOLD)
         os.chmod(HOLD, 0o755)
-        HOLD_MARK.write_text("installed by lna server/install.sh; clean --remove-hold deletes it\n")
+        HOLD_MARK.write_text("installed by Lanstoke server/install.sh; clean --remove-hold deletes it\n")
         did(f"local-use check: holders tool installed at {HOLD}")
     else:
         warn("local-use check: off until a holders tool is installed")
@@ -758,7 +768,7 @@ def peer_files():
 
 
 def server_peers(mode, conf, subnet):
-    """CLIENT keys: a key works only after a 'y' typed here. Only lna's own lines change."""
+    """CLIENT keys: a key works only after a 'y' typed here. Only Lanstoke's own lines change."""
     lines = ak_read()
     changed = False
     seen = set()
@@ -788,13 +798,16 @@ def server_peers(mode, conf, subnet):
         drop = {e["index"] for e in have}
         lines = [x for i, x in enumerate(lines) if i not in drop] + [gate_line(name, kt, kb, subnet)]
         changed = True
-        (lna_home(conf) / "ws" / name / "_out").mkdir(parents=True, exist_ok=True)
+        (lsk_home(conf) / "ws" / name / "_out").mkdir(parents=True, exist_ok=True)
         did(f"CLIENT {name} accepted ({fp}), from {subnet} only")
     for e in gate_entries(lines):
         if e["name"] not in seen:
             info(f"CLIENT {e['name']} is onboarded without a keys/peers file ({fingerprint(e['kb'])}); kept")
-    # the gate path (a moved clone) and the allowed subnet (another network) of every lna line
-    stale = [e for e in gate_entries(lines) if not same_path(e["gate"], GATE) or set(e["frm"].split(",")) != set(subnet.split(","))]
+    # the gate path (a moved clone) and the allowed subnet (another network) of every Lanstoke line
+    stale = [e for e in gate_entries(lines) if not same_path(e["gate"], GATE) or set(e["frm"].split(",")) != set(subnet.split(","))
+             or os.path.basename(e["gate"]) != GATE.name]     # from lna: a line through the old gate's name
+    if any(os.path.basename(e["gate"]) != GATE.name for e in stale):
+        info("key lines through lna-ssh-gate (its name before the rename) move to lsk-ssh-gate: the same keys")
     if stale:
         names = ", ".join(sorted({e["name"] for e in stale}))
         what = "point at another clone or allow another network than " + subnet
@@ -886,7 +899,7 @@ def server_network(mode):
             subprocess.run(["sudo", "systemctl", "enable", "--now", "avahi-daemon"])
 
 
-SIZING_DEFAULTS = {"LNA_GRADLE_WORKERS": 3, "LNA_MAX_EMUS": 2, "LNA_MAX_GRADLE": 1}     # lna-job's own defaults
+SIZING_DEFAULTS = {"LSK_GRADLE_WORKERS": 3, "LSK_MAX_EMUS": 2, "LSK_MAX_GRADLE": 1}     # lsk-job's own defaults
 
 
 def mem_total_gb():
@@ -903,35 +916,35 @@ def sizing_proposal():
     """Limits from this machine's CPUs and memory: a build's workers (all CPUs but one; each job is then
     sized from the load when it starts), AVDs at once (about 4 GB each, after 6 GB for the owner's own
     use and a build), and Gradle jobs at once (two from 8 CPUs and 24 GB; a second one still waits for
-    LNA_GRADLE_MIN_MB available)."""
+    LSK_GRADLE_MIN_MB available)."""
     cpus, gb = os.cpu_count() or 1, mem_total_gb()
-    return ({"LNA_GRADLE_WORKERS": max(1, cpus - 1), "LNA_MAX_EMUS": max(1, min(4, int((gb - 6) // 4))),
-             "LNA_MAX_GRADLE": 2 if cpus >= 8 and gb >= 24 else 1},
+    return ({"LSK_GRADLE_WORKERS": max(1, cpus - 1), "LSK_MAX_EMUS": max(1, min(4, int((gb - 6) // 4))),
+             "LSK_MAX_GRADLE": 2 if cpus >= 8 and gb >= 24 else 1},
             f"{cpus} CPUs, {gb:.0f} GB memory")
 
 
 def server_sizing(mode, conf):
-    """Propose each sizing setting lna.local.conf lacks, once; one the owner set is never touched."""
+    """Propose each sizing setting lsk.local.conf lacks, once; one the owner set is never touched."""
     prop, measured = sizing_proposal()
     have = {k: conf[k] for k in prop if k in conf}
     missing = {k: v for k, v in prop.items() if k not in conf}
     if have:
-        ok(f"sizing: {' '.join(f'{k}={v}' for k, v in have.items())} in lna.local.conf (measured {measured})")
+        ok(f"sizing: {' '.join(f'{k}={v}' for k, v in have.items())} in lsk.local.conf (measured {measured})")
     if not missing:
         return
     text = " ".join(f"{k}={v}" for k, v in missing.items())
     if mode == "check":
-        info(f"sizing: install proposes {text} (measured {measured}; lna's defaults until then)")
+        info(f"sizing: install proposes {text} (measured {measured}; Lanstoke's defaults until then)")
         return
     if confirm(f"sizing from this SERVER ({measured}): {text} (a build's workers at most, AVDs and Gradle jobs "
-               f"at once). Save it in lna.local.conf?", default_yes=True):
+               f"at once). Save it in lsk.local.conf?", default_yes=True):
         conf_set({k: str(v) for k, v in missing.items()})
     else:
-        info("sizing: lna's defaults kept (" + " ".join(f"{k}={SIZING_DEFAULTS[k]}" for k in missing) + ")")
+        info("sizing: Lanstoke's defaults kept (" + " ".join(f"{k}={SIZING_DEFAULTS[k]}" for k in missing) + ")")
 
 
 def server_port(conf):
-    return int(os.environ.get("LNA_PORT") or conf.get("LNA_PORT") or 8765)
+    return int(os.environ.get("LSK_PORT") or conf.get("LSK_PORT") or 8765)
 
 
 def server_pong(conf):
@@ -943,7 +956,7 @@ def server_pong(conf):
 
 
 def server_running(conf):
-    pid = lna_home(conf) / "server.pid"
+    pid = lsk_home(conf) / "server.pid"
     try:
         os.kill(int(pid.read_text().strip()), 0)
         return True
@@ -952,15 +965,15 @@ def server_running(conf):
 
 
 def server_process(mode, conf, args):
-    ctl = REPO / "server" / "lna-server.sh"
+    ctl = REPO / "server" / "lsk-server.sh"
     running = server_running(conf)
     if mode == "check" or args.no_start:
         (ok if running and server_pong(conf) else warn)(
             "server: " + ("running, answers on 127.0.0.1" if running and server_pong(conf) else "not running"))
         return
     # a running server keeps the code and settings it started with: restart when either is newer
-    newer = [f.name for f in (REPO / "server" / "lna-server.py", REPO / "server" / "lna-server.sh", CONF)
-             if running and f.exists() and f.stat().st_mtime > (lna_home(conf) / "server.pid").stat().st_mtime]
+    newer = [f.name for f in (REPO / "server" / "lsk-server.py", REPO / "server" / "lsk-server.sh", CONF)
+             if running and f.exists() and f.stat().st_mtime > (lsk_home(conf) / "server.pid").stat().st_mtime]
     if running and not (args.code_changed or args.restart or newer):
         verb = None
     else:
@@ -978,7 +991,7 @@ def server_process(mode, conf, args):
             ok(f"server: running, answers on 127.0.0.1:{server_port(conf)}" + (f" ({git_head()})" if verb else ""))
             return
         time.sleep(0.5)
-    fail("server: started but does not answer; see ~/lna/logs/server.out")
+    fail("server: started but does not answer; see ~/lsk/logs/server.out")
 
 
 def server_host_key(mode):
@@ -1012,12 +1025,244 @@ def server_host_key(mode):
     return fp
 
 
+# ------------------------------------------------------------------ from lna: moving a machine set up before
+# Lanstoke (lsk) was called lna. Nothing else in Lanstoke reads an old name: these steps move each one, after
+# a y, and check reports what is left. A step that cannot finish ends the run, since the moved code would not
+# find what kept its old name.
+BUSY_RE = re.compile(r"(^|/)l(sk|na)-(boxd|netd|emud)( |$)")
+
+
+def move_cache():
+    """CLIENT: ~/.cache/lna into ~/.cache/lsk, entry by entry (lsk-client.sh may have made the new one already);
+    what the new one has already stays. Returns True when the old folder is gone."""
+    old, new = HOME / ".cache" / "lna", HOME / ".cache" / "lsk"
+    if not old.is_dir():
+        return True
+    try:
+        new.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for f in old.iterdir():
+            if not (new / f.name).exists():
+                f.rename(new / f.name)
+        for f in old.iterdir():             # the same name in both: the new one is newer
+            shutil.rmtree(f) if f.is_dir() and not f.is_symlink() else f.unlink()
+        old.rmdir()
+    except OSError:
+        return False
+    return True
+
+
+def lna_busy(home):
+    """What of Lanstoke's still runs in this home: {"jobs", "boxes" (peers), "avds", "other" (processes)}. Boxes
+    and AVD relays are found by process (each names its socket or run folder in the home), jobs and AVDs by
+    their records."""
+    busy = {"jobs": [], "boxes": [], "avds": [], "other": []}
+    homes = {str(home), os.path.realpath(home)}
+    for pid in run(["pgrep", "-u", str(os.getuid()), "-f", "l[sn][ka]-(boxd|netd|emud)"]).stdout.split():
+        try:
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            continue
+        prog = next((w for w in cmd.split()[:3] if BUSY_RE.search(w)), None)
+        at = next((m for h in homes for m in [re.search(re.escape(h) + r"/(box|emus)/([^/ ]+)", cmd)] if m), None)
+        if not prog or not at:
+            continue                        # not one of this home's
+        name = at.group(2)[:-2] if at.group(1) == "emus" and at.group(2).endswith(".d") else at.group(2)
+        kind = "boxes" if at.group(1) == "box" else "avds"
+        if name not in busy[kind]:
+            busy[kind].append(name)
+    for kind, folder, key in (("jobs", "jobs", "id"), ("avds", "emus", "avd")):
+        for f in sorted((home / folder).glob("*.json")):
+            try:
+                d = json.loads(f.read_text())
+                if kind == "jobs" and d.get("status") != "running":
+                    continue
+                os.kill(int(d["pid"]), 0)
+                if str(d.get(key, f.stem)) not in busy[kind]:
+                    busy[kind].append(str(d.get(key, f.stem)))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+    return busy if any(busy.values()) else None
+
+
+def busy_text(busy):
+    return "; ".join(f"{k} {', '.join(v[:8])}" for k, v in busy.items() if v)
+
+
+def stop_commands(home, busy):
+    """The SERVER commands that stop the boxes and AVDs of a home (a CLIENT cannot reach this SERVER meanwhile)."""
+    job = REPO / "server" / "lsk-job"
+    return ([f"LSK_HOME={home} LSK_PEER={p} {job} box stop" for p in busy["boxes"]]
+            + [f"LSK_HOME={home} {job} avd stop {a}" for a in busy["avds"]])
+
+
+def migrate_conf(mode):
+    """lna.local.conf -> lsk.local.conf, its LNA_ keys renamed LSK_; the old file kept in ~/.cache/lsk/backups."""
+    global CONF
+    new = REPO / "lsk.local.conf"
+    if os.environ.get("LSK_CONF") or not OLD_CONF.is_file():
+        return True
+    if new.exists():
+        warn(f"settings: both {new.name} and {OLD_CONF.name} are in {REPO}: only {new.name} is read; remove "
+             f"{OLD_CONF.name} once it holds nothing you still need")
+        return True
+    if mode == "check":
+        warn(f"settings: {OLD_CONF.name} still has its name from before the rename (Lanstoke reads only "
+             f"{new.name}): {SIDE.lower()}/install.sh install moves it")
+        return True
+    if not confirm(f"settings: move {OLD_CONF.name} to {new.name}, its LNA_ keys renamed LSK_ (the old file is "
+                   f"kept in ~/.cache/lsk/backups)?", default_yes=True):
+        fail(f"settings: {OLD_CONF.name} not moved, and Lanstoke reads only {new.name}: nothing else done")
+        return False
+    lines = []
+    for line in OLD_CONF.read_text().splitlines():
+        if line.startswith("# This machine's lna setup"):
+            line = CONF_HEADER[0]
+        k, sep, v = line.partition("=")
+        if sep and re.match(r"^\s*lna_[A-Za-z0-9_]*\s*$", k, re.I):
+            line = "LSK_" + k.strip()[4:].upper() + "=" + v
+        lines.append(line)
+    bak = HOME / ".cache" / "lsk" / "backups" / f"lna.local.conf.{time.strftime('%Y%m%d-%H%M%S')}"
+    bak.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    shutil.copy2(OLD_CONF, bak)
+    os.chmod(bak, 0o600)
+    tmp = new.with_name(new.name + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, new)
+    OLD_CONF.unlink()
+    CONF = new
+    did(f"settings: {OLD_CONF.name} moved to {new.name}, keys renamed; the old file is in {bak}")
+    return True
+
+
+def migrate_home(mode, conf):
+    """SERVER: ~/lna -> ~/lsk, after a y and only while nothing of Lanstoke's runs; an explicit LSK_HOME stays."""
+    old, new = HOME / "lna", HOME / "lsk"
+    if os.environ.get("LSK_HOME") or conf.get("LSK_HOME") or not old.is_dir():
+        return True
+    again = "then run server/install.sh install again"
+    if new.exists():
+        (warn if mode == "check" else fail)(
+            f"home: both {old} and {new} exist, and Lanstoke uses only {new}: {old} holds what ran before the rename "
+            f"(workspaces, records, the token). Keep the one you need as {new}, remove the other, {again}")
+        return mode == "check"
+    if mode == "check":
+        warn(f"home: {old} still has its name from before the rename (Lanstoke uses only {new}): "
+             f"server/install.sh install moves it")
+        return True
+    busy = lna_busy(old)
+    if busy and busy["jobs"]:
+        fail(f"home: {old} not moved while a job runs ({busy_text(busy)}): wait until it ends, {again}")
+        return False
+    if busy and not busy["other"]:
+        if confirm(f"home: in {old} still run: {busy_text(busy)}. Stop them now (a box stops between builds; "
+                   f"an AVD shuts down)?", default_yes=True):
+            for p in busy["boxes"]:
+                lsk_job(conf, p, "box", "stop", timeout=180)
+            for a in busy["avds"]:
+                lsk_job(conf, "local", "avd", "stop", a, timeout=180)
+            busy = lna_busy(old)
+    if busy:
+        fail(f"home: {old} not moved, these still run: {busy_text(busy)}. Stop them on this SERVER: "
+             f"{'; '.join(stop_commands(old, busy)) or 'see ps'}; {again}")
+        return False
+    if not confirm(f"home: move {old} to {new} (a rename on one disk: workspaces, logs, records and the token "
+                   f"stay as they are; the server is stopped first and started again later)?", default_yes=True):
+        fail(f"home: {old} not moved, and Lanstoke uses only {new}: nothing else done")
+        return False
+    if server_running(conf):
+        r = run([REPO / "server" / "lsk-server.sh", "stop"], timeout=60, env=dict(os.environ, LSK_HOME=str(old)))
+        if r.returncode != 0:
+            fail(f"home: the server did not stop ({(r.stdout + r.stderr).strip()[-200:]}): {old} not moved; {again}")
+            return False
+    busy = lna_busy(old)
+    if busy:
+        fail(f"home: {old} not moved, these started meanwhile: {busy_text(busy)}; {again}")
+        return False
+    old.rename(new)
+    global TRANSCRIPT
+    if TRANSCRIPT and Path(TRANSCRIPT).is_relative_to(old):    # this run's log moved with the home
+        TRANSCRIPT = new / Path(TRANSCRIPT).relative_to(old)
+    did(f"home: {old} moved to {new}")
+    return True
+
+
+def old_variables():
+    """An LNA_ variable in this environment: Lanstoke reads only LSK_ ones (a shell profile may still set it)."""
+    for k in sorted(k for k in os.environ if k.startswith("LNA_")):
+        warn(f"{k} is set in this environment, and Lanstoke reads only LSK_{k[4:]}: rename it where it is set")
+
+
+def migrate_marks(mode):
+    """SERVER: the holders tool's mark (it says Lanstoke installed the tool) under its new name."""
+    old = HOLD.with_name(".installed-by-lna")
+    if not old.exists() or HOLD_MARK.exists():
+        return
+    if mode == "check":
+        warn(f"holders tool: its mark {old.name} still has its name from before the rename")
+        return
+    old.rename(HOLD_MARK)
+    did(f"holders tool: mark {old.name} renamed {HOLD_MARK.name}")
+
+
+def migrate_client(mode, conf, server):
+    """CLIENT: keep the key pair made before the rename and move the cache (the links: migrate_links, later)."""
+    old_key, new_key = HOME / ".ssh" / f"lna_{server}", HOME / ".ssh" / f"lsk_{server}"
+    if server and not (os.environ.get("LSK_SSH_KEY") or conf.get("LSK_SSH_KEY")) and old_key.exists() \
+            and not new_key.exists():
+        if mode == "check":
+            warn(f"key: {old_key} is used (its name from before the rename); client/install.sh records it as "
+                 f"LSK_SSH_KEY, so no new key and no new y at the SERVER")
+        else:
+            conf_set({"LSK_SSH_KEY": f"~/.ssh/{old_key.name}"})
+            did(f"key: the pair made before the rename stays ({old_key}): saved as LSK_SSH_KEY, no new y needed")
+    old_cache = HOME / ".cache" / "lna"
+    if old_cache.is_dir():
+        if mode == "check":
+            warn(f"cache: {old_cache} still has its name from before the rename")
+        elif move_cache():
+            did(f"cache: {old_cache} moved into {HOME / '.cache' / 'lsk'}")
+        else:
+            warn(f"cache: {old_cache} could not be moved; it is not used any more and may be removed")
+
+
+def old_links(conf):
+    """[(old link, its new name)]: the CLIENT's links from before the rename into this clone (they point at
+    nothing once the clone has the new names)."""
+    clone = os.path.realpath(REPO)
+    bins = Path(conf.get("LSK_BIN_DIR") or HOME / ".local" / "bin")
+    skills = Path(conf.get("LSK_SKILLS_DIR") or HOME / ".claude" / "skills")
+    return [(old, new) for old, new in ((bins / "lna-client.sh", bins / "lsk-client.sh"),
+                                        (skills / "lna-android-remote", skills / "lsk-android-remote"))
+            if old.is_symlink() and os.path.realpath(old).startswith(clone + os.sep)]
+
+
+def migrate_links(mode, conf):
+    """CLIENT, after the new links are made: the old ones go. What still calls lna-client.sh (another project's
+    script or notes) must call lsk-client.sh."""
+    clone = os.path.realpath(REPO)
+    for old, new in old_links(conf):
+        if mode == "check":
+            warn(f"old link {old}: still there (client/install.sh install removes it once {new.name} is linked)")
+        elif new.is_symlink() and os.path.realpath(new).startswith(clone + os.sep):
+            old.unlink()
+            did(f"old link {old} removed ({new.name} replaces it"
+                + (f"; what calls {old.name} must call {new.name})" if old.name.endswith(".sh") else ")"))
+
+
 def server_install(mode, args):
     conf = read_conf()
     if os.geteuid() == 0:
-        fail("run this as the account that runs lna, not as root")
+        fail("run this as the account that runs Lanstoke, not as root")
         return 1
-    info(f"{'checking' if mode == 'check' else 'setting up'} this machine as an lna SERVER ({socket.gethostname()}, "
+    old_variables()
+    if not migrate_conf(mode):              # from lna: before anything reads the settings
+        return summary("")
+    conf = read_conf()
+    if not migrate_home(mode, conf):
+        return summary("")
+    migrate_marks(mode)
+    info(f"{'checking' if mode == 'check' else 'setting up'} this machine as a Lanstoke SERVER ({socket.gethostname()}, "
          f"account {os.environ.get('USER', '?')}, clone {REPO})")
     server_tools(mode)
     java_home = server_java(mode, conf, args.reconfigure)
@@ -1036,7 +1281,7 @@ def server_install(mode, args):
         if avd_home:
             updates["ANDROID_AVD_HOME"] = avd_home
         if java_home:
-            updates["LNA_JAVA_HOME"] = java_home
+            updates["LSK_JAVA_HOME"] = java_home
         conf_set(updates)
         conf = read_conf()
     server_hold(mode, conf)
@@ -1058,7 +1303,7 @@ def server_install(mode, args):
 
 def server_add_peer(name, src):
     if not client_name_ok(name):
-        fail("CLIENT name: letters, digits, . _ - (up to 32); not 'local', lna's name for this host's own user")
+        fail("CLIENT name: letters, digits, . _ - (up to 32); not 'local', Lanstoke's name for this host's own user")
         return 1
     if src in (None, "-"):
         if sys.stdin.isatty():
@@ -1092,14 +1337,14 @@ def server_add_peer(name, src):
         return 1
     drop = {e["index"] for e in have}
     bak = ak_write([x for i, x in enumerate(lines) if i not in drop] + [gate_line(name, kt, kb, subnet)])
-    (lna_home(conf) / "ws" / name / "_out").mkdir(parents=True, exist_ok=True)
+    (lsk_home(conf) / "ws" / name / "_out").mkdir(parents=True, exist_ok=True)
     did(f"CLIENT {name} accepted ({fp}), from {subnet} only; {saved(bak)}")
     return 0
 
 
-def lna_job(conf, peer, *words, timeout=120, extra=None):
-    env = dict(os.environ, LNA_PEER=peer, LNA_HOME=str(lna_home(conf)), LNA_CONF=str(CONF), **(extra or {}))
-    return run([REPO / "server" / "lna-job", *words], env=env, timeout=timeout)
+def lsk_job(conf, peer, *words, timeout=120, extra=None):
+    env = dict(os.environ, LSK_PEER=peer, LSK_HOME=str(lsk_home(conf)), LSK_CONF=str(CONF), **(extra or {}))
+    return run([REPO / "server" / "lsk-job", *words], env=env, timeout=timeout)
 
 
 REQUEST_RE = re.compile(r"^(?P<item>avd create [A-Za-z0-9._=/ -]+?|jdk (?:[89]|[12][0-9]|30))  "
@@ -1107,9 +1352,9 @@ REQUEST_RE = re.compile(r"^(?P<item>avd create [A-Za-z0-9._=/ -]+?|jdk (?:[89]|[
 
 
 def setup_requests(conf):
-    """[(line, item, note, peer)] from lna-job's setup-requests.txt: what CLIENTs asked for that this host's
-    user sets up. Lines lna-job did not write are returned with item None."""
-    f = lna_home(conf) / "setup-requests.txt"
+    """[(line, item, note, peer)] from lsk-job's setup-requests.txt: what CLIENTs asked for that this host's
+    user sets up. Lines lsk-job did not write are returned with item None."""
+    f = lsk_home(conf) / "setup-requests.txt"
     if not f.is_file() or f.is_symlink():
         return []
     out = []
@@ -1125,14 +1370,14 @@ def server_requests(mode, conf):
         ok("setup requests from CLIENTs: none")
         return
     for line, item, note, _ in items:
-        warn(f"a CLIENT asked for: {item}  ({note})" if item else f"setup-requests.txt: a line lna did not write: {line}")
+        warn(f"a CLIENT asked for: {item}  ({note})" if item else f"setup-requests.txt: a line Lanstoke did not write: {line}")
     info("make them with: server/install.sh setup (it asks y for each); AVDs are ordered here only while "
-         "LNA_AVD_CREATE=off is in lna.local.conf: without it CLIENTs make them themselves within its limits")
+         "LSK_AVD_CREATE=off is in lsk.local.conf: without it CLIENTs make them themselves within its limits")
 
 
 def setup_jdk(v, note):
     """A JDK a CLIENT's build asked for, from the package manager after a y. True when it is there."""
-    if v in jdk_majors(read_conf().get("LNA_JAVA_HOME", "")):
+    if v in jdk_majors(read_conf().get("LSK_JAVA_HOME", "")):
         did(f"JDK {v} is already here")
         return True
     pm = pkg_manager()
@@ -1143,8 +1388,8 @@ def setup_jdk(v, note):
     if not confirm(f"JDK {v} ({note}). Install with: {' '.join(cmd)} ?"):
         return False
     subprocess.run(cmd)
-    if v in jdk_majors(read_conf().get("LNA_JAVA_HOME", "")):
-        did(f"installed JDK {v}; a CLIENT's box sees it after its next start (lna-client.sh box stop)")
+    if v in jdk_majors(read_conf().get("LSK_JAVA_HOME", "")):
+        did(f"installed JDK {v}; a CLIENT's box sees it after its next start (lsk-client.sh box stop)")
         return True
     warn(f"JDK {v} is still not in {JVM_DIR}: the package manager may not have it (newer JDKs often are not "
          f"packaged); the CLIENT's project can let Gradle download it (Foojay resolver plugin)")
@@ -1152,8 +1397,8 @@ def setup_jdk(v, note):
 
 
 def server_errors(conf, days=7):
-    """What lna-job, lna-server and lna-ssh-gate logged in logs/errors.log lately, by kind; crashes warn."""
-    f = lna_home(conf) / "logs" / "errors.log"
+    """What lsk-job, lsk-server and lsk-ssh-gate logged in logs/errors.log lately, by kind; crashes warn."""
+    f = lsk_home(conf) / "logs" / "errors.log"
     since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - days * 86400))
     kinds = {}
     try:
@@ -1166,7 +1411,7 @@ def server_errors(conf, days=7):
     text = ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())) or "none"
     crashes = kinds.get("ERROR", 0) + kinds.get("JOB", 0)
     (warn if crashes else ok)(f"errors logged in the last {days} days ({f}): {text}"
-                              + ("; crashes are in there with their tracebacks: server/lna-server.sh errors" if crashes else ""))
+                              + ("; crashes are in there with their tracebacks: server/lsk-server.sh errors" if crashes else ""))
 
 
 def server_setup(args):
@@ -1179,7 +1424,7 @@ def server_setup(args):
     made = set()
     for line, item, note, peer in items:
         if not item:
-            warn(f"skipped, not lna's: {line}")
+            warn(f"skipped, not Lanstoke's: {line}")
             continue
         if item.startswith("jdk "):
             if setup_jdk(int(item.split()[1]), note):
@@ -1187,16 +1432,16 @@ def server_setup(args):
             continue
         if not confirm(f"{item}  ({note}). Make it now? A missing system image is downloaded (1-2 GB)"):
             continue
-        r = lna_job(conf, "local", *item.split(), timeout=7200, extra={"LNA_ASKED_BY": peer})
+        r = lsk_job(conf, "local", *item.split(), timeout=7200, extra={"LSK_ASKED_BY": peer})
         out = (r.stdout + r.stderr).strip()
         if r.returncode == 0:
             did(out.splitlines()[-1] if out else f"done: {item}")
             made.add(line)
         else:
             warn(f"not made: {out[-400:]}")
-    # CLIENTs may have asked for more meanwhile: read the file again under lna-job's own lock and take out
+    # CLIENTs may have asked for more meanwhile: read the file again under lsk-job's own lock and take out
     # only what was made here
-    home = lna_home(conf)
+    home = lsk_home(conf)
     f = home / "setup-requests.txt"
     (home / "locks").mkdir(parents=True, exist_ok=True)
     with open(home / "locks" / "requests.lock", "a+") as lock:
@@ -1219,15 +1464,15 @@ def server_remove_peer(name):
         return 1
     drop = {e["index"] for e in have}
     bak = ak_write([x for i, x in enumerate(lines) if i not in drop])
-    lna_job(read_conf(), name, "box", "stop")
-    did(f"CLIENT {name} revoked; {saved(bak)}; its workspace stays in {lna_home(read_conf()) / 'ws' / name}")
+    lsk_job(read_conf(), name, "box", "stop")
+    did(f"CLIENT {name} revoked; {saved(bak)}; its workspace stays in {lsk_home(read_conf()) / 'ws' / name}")
     if (REPO / "keys" / "peers" / f"{name}.pub").exists():
         info(f"keys/peers/{name}.pub is still in this clone: delete it or the next install asks again")
     return 0
 
 
 def _writable_retry(func, path, exc_info):
-    """rmtree's onerror: a folder lna made read-only (an AVD's ~/lna/emus/<avd>.d, left by a crash) is made
+    """rmtree's onerror: a folder Lanstoke made read-only (an AVD's ~/lsk/emus/<avd>.d, left by a crash) is made
     writable and the removal tried once more; any other failure stands."""
     if func not in (os.unlink, os.rmdir) or not isinstance(exc_info[1], PermissionError):
         raise exc_info[1]
@@ -1254,18 +1499,18 @@ def slow_delete(paths, label):
 
 def server_clean(args):
     conf = read_conf()
-    home = lna_home(conf)
+    home = lsk_home(conf)
     plan = []
     if server_running(conf):
-        plan.append(("stop the lna server", lambda: run([REPO / "server" / "lna-server.sh", "stop"])))
+        plan.append(("stop the Lanstoke server", lambda: run([REPO / "server" / "lsk-server.sh", "stop"])))
     emus = sorted(f.stem for f in (home / "emus").glob("*.json"))
     if emus:
-        plan.append((f"stop the emulators lna started: {' '.join(emus)}",
-                     lambda: [lna_job(conf, "local", "avd", "stop", a) for a in emus]))
+        plan.append((f"stop the emulators Lanstoke started: {' '.join(emus)}",
+                     lambda: [lsk_job(conf, "local", "avd", "stop", a) for a in emus]))
     peers = sorted(d.name for d in (home / "ws").iterdir()) if (home / "ws").is_dir() else []
     if peers:
         plan.append((f"stop the CLIENT sandboxes: {' '.join(peers)}",
-                     lambda: [lna_job(conf, p, "box", "stop") for p in peers]))
+                     lambda: [lsk_job(conf, p, "box", "stop") for p in peers]))
     lines = ak_read()
     gates = gate_entries(lines)
     if gates:
@@ -1279,25 +1524,26 @@ def server_clean(args):
                          lambda: slow_delete([p for p in home.iterdir() if p.name != "ws"], f"{home} except ws/")))
         else:
             plan.append((f"delete {home} (workspaces, results, logs, token)", lambda: slow_delete([home], str(home))))
-    tmp_root = Path(conf.get("LNA_BOX_TMP_ROOT", "/tmp"))
-    boxes = sorted(tmp_root.glob("lna-box-*"))
+    tmp_root = Path(conf.get("LSK_BOX_TMP_ROOT", "/tmp"))
+    boxes = sorted(tmp_root.glob("lsk-box-*")) + sorted(tmp_root.glob("lna-box-*"))     # from lna: old boxes' too
     if boxes:
         plan.append((f"delete the sandboxes' /tmp folders: {' '.join(str(b) for b in boxes)}",
                      lambda: slow_delete(boxes, "the sandboxes' /tmp folders")))
     if CONF.exists():
         plan.append((f"delete {CONF}", lambda: CONF.unlink()))
+    old_mark = HOLD.with_name(".installed-by-lna")     # from lna: the mark under its old name
     if args.remove_hold and HOLD.exists():
-        if HOLD_MARK.exists():
+        if HOLD_MARK.exists() or old_mark.exists():
             plan.append((f"delete the holders tool {HOLD}",
-                         lambda: [HOLD.unlink(), HOLD_MARK.unlink(missing_ok=True)]))
+                         lambda: [HOLD.unlink(), HOLD_MARK.unlink(missing_ok=True), old_mark.unlink(missing_ok=True)]))
         else:
-            info(f"{HOLD} was not installed by lna (no {HOLD_MARK.name}): kept")
+            info(f"{HOLD} was not installed by Lanstoke (no {HOLD_MARK.name}): kept")
     if args.remove_ssh_hardening and DROPIN.exists() and DROPIN.read_text() == DROPIN_TEXT:
         plan.append((f"delete {DROPIN} (password login comes BACK) and reload sshd",
                      lambda: [subprocess.run(["sudo", "rm", "-f", str(DROPIN)]),
                               subprocess.run(["sudo", "systemctl", "reload", sshd_unit()])]))
     if not plan:
-        ok("nothing of lna is set up here")
+        ok("nothing of Lanstoke is set up here")
         return 0
     for i, (what, _f) in enumerate(plan, 1):
         say("plan", f"{i}. {what}")
@@ -1326,7 +1572,7 @@ def server_clean(args):
 def client_tools(mode):
     tools = ["python3", "git", "ssh", "ssh-keygen", "ssh-keyscan", "rsync", "nc"]
     tools.append("ip" if shutil.which("ip") or not shutil.which("ifconfig") else "ifconfig")
-    ensure_tools(tools, mode, "lna-client.sh needs them")
+    ensure_tools(tools, mode, "lsk-client.sh needs them")
 
 
 def server_descriptors():
@@ -1389,11 +1635,11 @@ OTHER_KEY = {}      # find_server: a host at the SERVER's name or last address t
 
 
 def find_server(alias, mdns, want_blob):
-    """(address, host key) of the SERVER: LNA_ADDR, the cached address, mDNS, then a LAN scan.
+    """(address, host key) of the SERVER: LSK_ADDR, the cached address, mDNS, then a LAN scan.
     A host found by name or address with another key is never taken; it is noted in OTHER_KEY."""
     def cached():
         try:
-            return (HOME / ".cache" / "lna" / f"{alias}.addr").read_text().strip()
+            return (HOME / ".cache" / "lsk" / f"{alias}.addr").read_text().strip()
         except OSError:
             return ""
 
@@ -1402,7 +1648,7 @@ def find_server(alias, mdns, want_blob):
             return str(socket.getaddrinfo(mdns, 22, socket.AF_INET)[0][4][0])
         except (OSError, IndexError):
             return ""
-    for get in (lambda: os.environ.get("LNA_ADDR", ""), cached, by_mdns):
+    for get in (lambda: os.environ.get("LSK_ADDR", ""), cached, by_mdns):
         a = get()
         k = host_key_at(a) if a else None
         if k and (want_blob is None or k == want_blob):
@@ -1448,7 +1694,7 @@ def git_commit_file(path, message, mode, args):
 
 def client_server_choice(mode, conf):
     servers = server_descriptors()
-    name = os.environ.get("LNA_SERVER_NAME") or conf.get("LNA_SERVER_NAME")
+    name = os.environ.get("LSK_SERVER_NAME") or conf.get("LSK_SERVER_NAME")
     if not name and len(servers) == 1:
         name = next(iter(servers))
     if not name and mode != "check":
@@ -1456,36 +1702,41 @@ def client_server_choice(mode, conf):
                 (f" one of {', '.join(servers)}" if servers else ""))
         name = (a or "").strip()
     if not name or not NAME_RE.match(name):
-        fail("no SERVER chosen: run client/install.sh at a terminal, or set LNA_SERVER_NAME")
+        fail("no SERVER chosen: run client/install.sh at a terminal, or set LSK_SERVER_NAME")
         return None, None, {}
     desc = servers.get(name, {})
-    user = os.environ.get("LNA_USER") or conf.get("LNA_USER") or desc.get("user")
+    user = os.environ.get("LSK_USER") or conf.get("LSK_USER") or desc.get("user")
     if not user and mode != "check":
-        user = (ask(f"SERVER {name}: the account lna runs under there (server/install.sh prints it):") or "").strip()
+        user = (ask(f"SERVER {name}: the account Lanstoke runs under there (server/install.sh prints it):") or "").strip()
     if not user:
         fail(f"SERVER {name}: no account name")
     return name, user, desc
 
 
 def client_install(mode, args):
+    old_variables()
+    if not migrate_conf(mode):              # from lna: before anything reads the settings
+        return summary("")
     conf = read_conf()
-    info(f"{'checking' if mode == 'check' else 'setting up'} this machine as an lna CLIENT ({socket.gethostname()}, clone {REPO})")
+    info(f"{'checking' if mode == 'check' else 'setting up'} this machine as a Lanstoke CLIENT ({socket.gethostname()}, clone {REPO})")
     client_tools(mode)
     server, user, desc = client_server_choice(mode, conf)
     if not server:
         return summary("")
-    peer = os.environ.get("LNA_PEER_NAME") or conf.get("LNA_PEER_NAME")
+    migrate_client(mode, conf, server)      # from lna
+    conf = read_conf()
+    peer = os.environ.get("LSK_PEER_NAME") or conf.get("LSK_PEER_NAME")
     if not peer and mode != "check":
         default = re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname().split(".")[0])[:32]
         peer = (ask(f"this CLIENT's name on the SERVER, or Enter for {default}:", default) or default).strip()
     if not peer or not client_name_ok(peer):
         fail("this CLIENT has no usable name (letters, digits, . _ -; not 'local')")
         return summary("")
-    alias = os.environ.get("LNA_ALIAS") or conf.get("LNA_ALIAS") or f"{server}-lna"
-    mdns = os.environ.get("LNA_MDNS") or conf.get("LNA_MDNS") or f"{server}.local"
-    key = Path(os.path.expanduser(os.environ.get("LNA_SSH_KEY") or conf.get("LNA_SSH_KEY") or f"~/.ssh/lna_{server}"))
+    alias = os.environ.get("LSK_ALIAS") or conf.get("LSK_ALIAS") or f"{server}-lsk"
+    mdns = os.environ.get("LSK_MDNS") or conf.get("LSK_MDNS") or f"{server}.local"
+    key = Path(os.path.expanduser(os.environ.get("LSK_SSH_KEY") or conf.get("LSK_SSH_KEY") or f"~/.ssh/lsk_{server}"))
     if mode != "check":
-        conf_set({"LNA_SERVER_NAME": server, "LNA_USER": user or "", "LNA_PEER_NAME": peer})
+        conf_set({"LSK_SERVER_NAME": server, "LSK_USER": user or "", "LSK_PEER_NAME": peer})
 
     # 1. this CLIENT's key pair; the private half never leaves ~/.ssh
     if key.exists():
@@ -1526,7 +1777,7 @@ def client_install(mode, args):
             warn(f"keys/peers/{peer}.pub {'holds another key' if in_repo else 'is missing'}: install writes it")
         elif in_repo and not confirm(f"keys/peers/{peer}.pub holds ANOTHER key ({fingerprint(in_repo)}): "
                                      f"replace it with this CLIENT's ({mine[2]})?"):
-            fail(f"keys/peers/{peer}.pub holds another CLIENT's key: choose another name (LNA_PEER_NAME)")
+            fail(f"keys/peers/{peer}.pub holds another CLIENT's key: choose another name (LSK_PEER_NAME)")
         else:
             repo_pub.parent.mkdir(parents=True, exist_ok=True)
             repo_pub.write_text(f"{mine[0]} {mine[1]} {peer}\n")
@@ -1607,14 +1858,15 @@ def client_install(mode, args):
         os.chmod(kh, 0o600)
         did(f"host key of {server} pinned as {alias} in {kh} ({fingerprint(want)})")
     if mode != "check":
-        cache = HOME / ".cache" / "lna" / f"{alias}.addr"
+        cache = HOME / ".cache" / "lsk" / f"{alias}.addr"
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(addr + "\n")
-    # 4. lna-client.sh on PATH and the Claude skill, both as links into this clone (git pull updates them)
+    # 4. lsk-client.sh on PATH and the Claude skill, both as links into this clone (git pull updates them)
     client_links(mode, conf, args)
+    migrate_links(mode, conf)               # from lna: after the new links exist
     # 5. first contact
     client_contact(mode, server, peer)
-    return summary(f"this CLIENT is ready: lna-client.sh reaches SERVER {server}" if mode != "check"
+    return summary(f"this CLIENT is ready: lsk-client.sh reaches SERVER {server}" if mode != "check"
                    else "check done: nothing failed")
 
 
@@ -1631,7 +1883,7 @@ def link(target, at, mode, what):
         at.unlink()
     elif at.exists():
         same = run(["diff", "-rq", at, target]).returncode == 0
-        if not same and not confirm(f"{at} exists and is not lna's link: move it aside to {at}.bak.<time>?"):
+        if not same and not confirm(f"{at} exists and is not Lanstoke's link: move it aside to {at}.bak.<time>?"):
             fail(f"{what}: {at} left as it is; nothing linked")
             return False
         bak = f"{at}.bak.{int(time.time())}"
@@ -1644,48 +1896,48 @@ def link(target, at, mode, what):
 
 
 def client_links(mode, conf, args):
-    bin_dir = Path(conf.get("LNA_BIN_DIR") or HOME / ".local" / "bin")
-    link(REPO / "client" / "lna-client.sh", bin_dir / "lna-client.sh", mode, "lna-client.sh")
+    bin_dir = Path(conf.get("LSK_BIN_DIR") or HOME / ".local" / "bin")
+    link(REPO / "client" / "lsk-client.sh", bin_dir / "lsk-client.sh", mode, "lsk-client.sh")
     if str(bin_dir) not in os.environ.get("PATH", "").split(":"):
         warn(f"{bin_dir} is not on PATH: add  export PATH=\"{bin_dir}:$PATH\"  to ~/.bashrc (or ~/.zshrc)")
-    skills = conf.get("LNA_SKILLS_DIR")
+    skills = conf.get("LSK_SKILLS_DIR")
     if (not skills or args.reconfigure) and mode != "check":
         default = str(HOME / ".claude" / "skills")
         a = ask(f"where should the Claude skill go? Enter for {default} (all your projects), or paste a "
                 f"project's .claude/skills folder:", default)
         skills = os.path.abspath(os.path.expanduser((a or default).strip().strip("'\"")))
-        conf_set({"LNA_SKILLS_DIR": skills})
+        conf_set({"LSK_SKILLS_DIR": skills})
     skills = skills or str(HOME / ".claude" / "skills")
-    link(REPO / "client" / "skills" / "lna-android-remote", Path(skills) / "lna-android-remote", mode, "Claude skill")
-    client_hook(Path(skills) / "lna-android-remote" / "SKILL.md")
+    link(REPO / "client" / "skills" / "lsk-android-remote", Path(skills) / "lsk-android-remote", mode, "Claude skill")
+    client_hook(Path(skills) / "lsk-android-remote" / "SKILL.md")
 
 
 def client_hook(skill_md):
     """The skill's hook, as Claude Code reads it from the frontmatter: once a session, before the first Bash
-    command, lna-client.sh update --hook. Reported only: lna-client.sh hook runs it and shows what it tells."""
+    command, lsk-client.sh update --hook. Reported only: lsk-client.sh hook runs it and shows what it tells."""
     try:
         text = skill_md.read_text()
     except OSError:
         return                                   # the link line above says why
     fm = text.split("\n---", 1)[0] if text.startswith("---") else ""
     need = {"hooks:": re.search(r"^hooks:\s*$", fm, re.M), "PreToolUse": re.search(r"^\s+PreToolUse:\s*$", fm, re.M),
-            "matcher: Bash": re.search(r"matcher:\s*Bash\s*$", fm, re.M), "lna-client.sh update --hook":
-            "lna-client.sh update --hook" in fm, "once: true": re.search(r"^\s+once:\s*true\s*$", fm, re.M)}
+            "matcher: Bash": re.search(r"matcher:\s*Bash\s*$", fm, re.M), "lsk-client.sh update --hook":
+            "lsk-client.sh update --hook" in fm, "once: true": re.search(r"^\s+once:\s*true\s*$", fm, re.M)}
     missing = [k for k, v in need.items() if not v]
     if missing:
         warn(f"Claude skill hook: {skill_md} lacks {', '.join(missing)}: sessions are not brought up to date by it "
-             f"(lna-client.sh update does it by hand)")
+             f"(lsk-client.sh update does it by hand)")
     else:
-        ok("Claude skill hook: before a session's first Bash command, once: lna-client.sh update --hook "
-           "(lna-client.sh hook runs it and shows what it tells the session)")
+        ok("Claude skill hook: before a session's first Bash command, once: lsk-client.sh update --hook "
+           "(lsk-client.sh hook runs it and shows what it tells the session)")
     if not (shutil.which("timeout") or shutil.which("gtimeout")):
         warn("no timeout (or gtimeout) command: the hook's update runs without its 60 s limit "
              "(macOS: brew install coreutils)")
 
 
 def client_contact(mode, server, peer):
-    cli = REPO / "client" / "lna-client.sh"
-    env = dict(os.environ, LNA_CONF=str(CONF), LNA_NO_CACHE="1" if mode == "check" else "")
+    cli = REPO / "client" / "lsk-client.sh"
+    env = dict(os.environ, LSK_CONF=str(CONF), LSK_NO_CACHE="1" if mode == "check" else "")
     r = run([cli, "ping"], env=env, timeout=180)
     out = (r.stdout + r.stderr).strip()
     if "PONG" in out:
@@ -1699,13 +1951,13 @@ def client_contact(mode, server, peer):
                  f"the SERVER run: server/install.sh update   (it asks you to accept CLIENT {peer})")
         return
     elif "DOWN " in out or "not running" in out:     # DOWN: the gate's line since L-12; older SERVERs: REFUSE
-        fail(f"SERVER {server}: lna is not running there. On the SERVER run: server/install.sh")
+        fail(f"SERVER {server}: Lanstoke is not running there. On the SERVER run: server/install.sh")
         return
     else:
         fail(f"SERVER {server}: {out[-300:] or 'no answer'}")
         return
     srv = run([cli, "help"], env=env, timeout=60).stdout
-    m = re.search(r"^lna-server commit (\S+)", srv, re.M)
+    m = re.search(r"^lsk-server commit (\S+)", srv, re.M)
     st = run([cli, "status"], env=env, timeout=60).stdout
     upd = next((line for line in st.splitlines() if line.startswith("update from CLIENTs:")), "")
     remote = upd.startswith("update from CLIENTs: on")
@@ -1719,7 +1971,7 @@ def client_contact(mode, server, peer):
         ok(f"SERVER runs the same commit as this clone ({mine})")
     elif m:
         warn(f"SERVER runs {m.group(1)}, this clone is at {mine}: push, then "
-             + ("here: lna-client.sh update" if remote else "on the SERVER run: server/install.sh update"))
+             + ("here: lsk-client.sh update" if remote else "on the SERVER run: server/install.sh update"))
     lu = next((line for line in st.splitlines() if line.startswith("local use")), "")
     if lu:
         (ok if "checked with" in lu else warn)(f"SERVER {lu}")
@@ -1727,11 +1979,11 @@ def client_contact(mode, server, peer):
 
 def client_rotate(args):
     conf = read_conf()
-    server = conf.get("LNA_SERVER_NAME")
+    server = conf.get("LSK_SERVER_NAME")
     if not server:
         fail("no SERVER set up here yet: run client/install.sh first")
         return 1
-    key = Path(conf.get("LNA_SSH_KEY") or HOME / ".ssh" / f"lna_{server}")
+    key = Path(conf.get("LSK_SSH_KEY") or HOME / ".ssh" / f"lsk_{server}")
     if not confirm(f"make a NEW key instead of {key}? Jobs stop working until the SERVER accepts it "
                    f"(server/install.sh {'add-peer' if keys_stay_local() else 'update'} there)"):
         return 1
@@ -1745,33 +1997,39 @@ def client_rotate(args):
 
 def client_clean(args):
     conf = read_conf()
-    server = conf.get("LNA_SERVER_NAME", "")
-    alias = conf.get("LNA_ALIAS") or (f"{server}-lna" if server else "")
+    server = conf.get("LSK_SERVER_NAME", "")
+    alias = conf.get("LSK_ALIAS") or (f"{server}-lsk" if server else "")
     plan = []
-    for at, target in ((Path(conf.get("LNA_BIN_DIR") or HOME / ".local" / "bin") / "lna-client.sh",
-                        REPO / "client" / "lna-client.sh"),
-                       (Path(conf.get("LNA_SKILLS_DIR") or HOME / ".claude" / "skills") / "lna-android-remote",
-                        REPO / "client" / "skills" / "lna-android-remote")):
+    for at, target in ((Path(conf.get("LSK_BIN_DIR") or HOME / ".local" / "bin") / "lsk-client.sh",
+                        REPO / "client" / "lsk-client.sh"),
+                       (Path(conf.get("LSK_SKILLS_DIR") or HOME / ".claude" / "skills") / "lsk-android-remote",
+                        REPO / "client" / "skills" / "lsk-android-remote")):
         if at.is_symlink() and os.path.realpath(at) == os.path.realpath(target):
             plan.append((f"remove the link {at}", lambda at=at: at.unlink()))
-    if alias and pinned(alias):
-        plan.append((f"remove the pinned host key {alias} from {known_hosts()} (ssh-keygen -R)",
-                     lambda: run(["ssh-keygen", "-R", alias, "-f", known_hosts()])))
-    cache = HOME / ".cache" / "lna"
-    if cache.exists():
-        plan.append((f"delete {cache}", lambda: shutil.rmtree(cache)))
-    key = Path(conf.get("LNA_SSH_KEY") or (HOME / ".ssh" / f"lna_{server}" if server else HOME / ".ssh" / "-"))
+    for at, _new in old_links(conf):        # from lna
+        plan.append((f"remove the link {at}", lambda at=at: at.unlink()))
+    for a in dict.fromkeys([alias] + ([f"{server}-lna"] if server else [])):     # from lna: the old alias too
+        if a and pinned(a):
+            plan.append((f"remove the pinned host key {a} from {known_hosts()} (ssh-keygen -R)",
+                         lambda a=a: run(["ssh-keygen", "-R", a, "-f", known_hosts()])))
+    for cache in (HOME / ".cache" / "lsk", HOME / ".cache" / "lna"):
+        if cache.exists():
+            plan.append((f"delete {cache}", lambda cache=cache: shutil.rmtree(cache)))
+    key = Path(conf.get("LSK_SSH_KEY") or (HOME / ".ssh" / f"lsk_{server}" if server else HOME / ".ssh" / "-"))
+    if not conf.get("LSK_SSH_KEY") and server and not key.exists():
+        key = HOME / ".ssh" / f"lna_{server}"   # from lna: a pair made before the rename
     if args.remove_key and key.exists():
         plan.append((f"delete the key pair {key} and {key}.pub",
                      lambda: [key.unlink(), Path(str(key) + ".pub").unlink(missing_ok=True)]))
-    if CONF.exists():
-        plan.append((f"delete {CONF}", lambda: CONF.unlink()))
+    for c in dict.fromkeys([CONF, REPO / "lsk.local.conf", OLD_CONF]):
+        if c.exists():
+            plan.append((f"delete {c}", lambda c=c: c.unlink()))
     if not plan:
-        ok("nothing of lna is set up here")
+        ok("nothing of Lanstoke is set up here")
         return 0
     for i, (what, _f) in enumerate(plan, 1):
         say("plan", f"{i}. {what}")
-    peer = conf.get("LNA_PEER_NAME", "<name>")
+    peer = conf.get("LSK_PEER_NAME", "<name>")
     info(f"kept: installed packages, this clone, keys/peers/{peer}.pub in the repo"
          + ("" if args.remove_key else ", the key pair (--remove-key)"))
     info(f"on the SERVER, revoke this CLIENT with: server/install.sh remove-peer {peer}")
@@ -1793,7 +2051,9 @@ def start_transcript(a, argv):
     global TRANSCRIPT
     if a.command == "check":            # check changes nothing, not even this log
         return
-    d = lna_home(read_conf()) / "logs" if a.side == "server" else HOME / ".cache" / "lna"
+    d = lsk_home(read_conf()) / "logs" if a.side == "server" else HOME / ".cache" / "lsk"
+    if a.side == "client":
+        move_cache()                        # from lna: before this log is made in the new cache
     try:
         d.mkdir(parents=True, exist_ok=True)
         f = d / "install.log"
@@ -1824,7 +2084,7 @@ def main(argv):
     p.add_argument("--no-start", action="store_true", help="SERVER: set up, but don't start the server")
     p.add_argument("--no-git", action="store_true", help="CLIENT: don't commit keys; print the SERVER command")
     p.add_argument("--apply", action="store_true", help="clean: really remove (asks for 'yes')")
-    p.add_argument("--keep-workspaces", action="store_true", help="SERVER clean: keep ~/lna/ws")
+    p.add_argument("--keep-workspaces", action="store_true", help="SERVER clean: keep ~/lsk/ws")
     p.add_argument("--remove-hold", action="store_true", help="SERVER clean: also delete the holders tool")
     p.add_argument("--remove-ssh-hardening", action="store_true", help="SERVER clean: password login back on")
     p.add_argument("--remove-key", action="store_true", help="CLIENT clean: also delete the key pair")

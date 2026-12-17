@@ -8,23 +8,23 @@
 # Each machine's own inventory; never shared or edited by another machine
 .claude/hosts/
 
-# A py_compile check leaves this behind (lna-server skill)
+# A py_compile check leaves this behind (lsk-server skill)
 __pycache__/
 *.pyc
 
-# Secrets and per-machine settings: they live in ~/lna and ~/.ssh, never here
+# Secrets and per-machine settings: they live in ~/lsk and ~/.ssh, never here
 server.token
 *.token
-lna.conf
-/lna_*
+lsk.conf
+/lsk_*
 id_*
 *.pem
 *.key
 authorized_keys*
 known_hosts*
 
-# This machine's lna setup, written by server/install.sh or client/install.sh
-lna.local.conf
+# This machine's Lanstoke setup, written by server/install.sh or client/install.sh
+*.local.conf
 
 # This clone's own notes: what ran for real on its machines, dated (CLAUDE.md, CLIENT-SETUP.md)
 .claude/knowledge.md

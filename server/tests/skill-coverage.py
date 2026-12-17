@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Rafał Stańczuk and the LocalNetworkAndroidAgents contributors
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """Does the CLIENT skill name everything a CLIENT can ask for? Reads the names from the code itself (never a
-copy of them): lna-server.py's JOBS, the job words of lna_job/dispatch.py's main(), the device actions of
+copy of them): lsk-server.py's JOBS, the job words of lsk_job/dispatch.py's main(), the device actions of
 devices.device(), the shell commands, logcat buffers, Gradle words, avd create settings, GPU modes, sdk install
-packages, and lna-client.sh's own commands. Parsed, never imported: nothing of lna runs.
+packages, and lsk-client.sh's own commands. Parsed, never imported: nothing of Lanstoke runs.
 
 usage: python3 -I skill-coverage.py <repo>   prints one line per name the skill lacks, then a count line;
 exit 0 when none is missing and every kind found at least its floor (a broken reading must not pass empty)."""
@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 R = Path(sys.argv[1])
-SKILL = R / "client" / "skills" / "lna-android-remote" / "SKILL.md"
+SKILL = R / "client" / "skills" / "lsk-android-remote" / "SKILL.md"
 _trees = {}
 
 
@@ -72,7 +72,7 @@ def compared(fn, var):
 def job_words():
     """'<job> <word>' for each branch of main() that tests both j and a's first word (avd start, box stop)."""
     out = set()
-    for n in ast.walk(func("server/lna_job/dispatch.py", "main")):
+    for n in ast.walk(func("server/lsk_job/dispatch.py", "main")):
         if not isinstance(n, ast.If):
             continue
         job = sub = None
@@ -90,8 +90,8 @@ def job_words():
 
 
 def client_words():
-    """lna-client.sh's own commands: its case labels at the top level, and --addr."""
-    text = (R / "client" / "lna-client.sh").read_text()
+    """lsk-client.sh's own commands: its case labels at the top level, and --addr."""
+    text = (R / "client" / "lsk-client.sh").read_text()
     words = {w for m in re.finditer(r"^  ((?:-{0,2}[a-z]+)(?:\|-{0,2}[a-z]+)*)\)", text, re.M) for w in m.group(1).split("|")}
     words |= set(re.findall(r'"\$\{1:-\}" == (--[a-z]+)', text))
     # for a person at a terminal, never for a session: this very text, the hook the session already ran, --help
@@ -123,31 +123,31 @@ def check(kind, names, ok):
     checks[kind] = (sorted(names), sorted(n for n in names if not ok(n)))
 
 
-# the SERVER's jobs: as a command (lna-client.sh <job>, or `<job> in a code span)
+# the SERVER's jobs: as a command (lsk-client.sh <job>, or `<job> in a code span)
 # a command ends at a blank or the code span's end: `gradle.properties` is no gradle job
 END = r"(?=[ `]|$)"
-check("job", literal("server/lna-server.py", "JOBS"), lambda j: re.search(r"(lna-client\.sh |`)" + re.escape(j) + END, body, re.M))
+check("job", literal("server/lsk-server.py", "JOBS"), lambda j: re.search(r"(lsk-client\.sh |`)" + re.escape(j) + END, body, re.M))
 check("job word", job_words(), lambda w: named(tok(w)))
 # device actions, as the skill writes them: device <avd> <action> ..., or after a | on such a line
-dev = set(compared(func("server/lna_job/devices.py", "device"), "action"))
+dev = set(compared(func("server/lsk_job/devices.py", "device"), "action"))
 check("device action", dev, lambda a: any("device <avd>" in ln and re.search(r"(device <avd> |\| )" + re.escape(a) + r"(?![\w-])", ln)
                                            for ln in lines))
-shell = literal("server/lna_job/devices.py", "SHELL_CMDS")
+shell = literal("server/lsk_job/devices.py", "SHELL_CMDS")
 check("shell command", shell, lambda c: one_line_names([c], r"device <avd> shell|`shell`"))
-bufs = literal("server/lna_job/devices.py", "LOG_BUFFERS")
+bufs = literal("server/lsk_job/devices.py", "LOG_BUFFERS")
 check("logcat buffer", bufs, lambda b: one_line_names([b], r"logcat \[|logcat <"))
 # Gradle words: FLAGS, the words gradle_args() takes with a value, --max-workers, -P and env= words
-gw = set(literal("server/lna_job/gradle.py", "FLAGS")) | set(compared(func("server/lna_job/gradle.py", "gradle_args"), "a"))
-gw |= set(re.findall(r"--[a-z-]+", pattern("server/lna_job/gradle.py", "WORKERS")))
+gw = set(literal("server/lsk_job/gradle.py", "FLAGS")) | set(compared(func("server/lsk_job/gradle.py", "gradle_args"), "a"))
+gw |= set(re.findall(r"--[a-z-]+", pattern("server/lsk_job/gradle.py", "WORKERS")))
 check("gradle word", gw, lambda w: named(tok(w)))
 check("gradle word form", {"-P", "env="}, lambda w: named(re.escape(w) + r"<"))
-avd_keys = set(literal("server/lna_job/avds.py", "AVD_SETTINGS")) | set(literal("server/lna_job/avds.py", "AVD_FLAGS")) \
-    | set(compared(func("server/lna_job/avds.py", "avd_create"), "k"))
+avd_keys = set(literal("server/lsk_job/avds.py", "AVD_SETTINGS")) | set(literal("server/lsk_job/avds.py", "AVD_FLAGS")) \
+    | set(compared(func("server/lsk_job/avds.py", "avd_create"), "k"))
 check("avd create setting", avd_keys, lambda k: named(tok(k) + "="))
-check("gpu mode", literal("server/lna_job/emu.py", "GPU_MODES"), lambda g: named(tok(g)))
-pkgs = set(re.findall(r"(?:\^\(|\|)([a-z-]+)/", pattern("server/lna_job/sdk.py", "SDK_PKG")))
+check("gpu mode", literal("server/lsk_job/emu.py", "GPU_MODES"), lambda g: named(tok(g)))
+pkgs = set(re.findall(r"(?:\^\(|\|)([a-z-]+)/", pattern("server/lsk_job/sdk.py", "SDK_PKG")))
 check("sdk install package", pkgs, lambda p: named(r"(?<![\w-])" + re.escape(p) + "/"))
-check("client command", client_words(), lambda c: re.search(r"lna-client\.sh " + re.escape(c) + END, body, re.M))
+check("client command", client_words(), lambda c: re.search(r"lsk-client\.sh " + re.escape(c) + END, body, re.M))
 
 FLOOR = {"job": 15, "job word": 10, "device action": 20, "shell command": 15, "logcat buffer": 5, "gradle word": 20,
          "gradle word form": 2, "avd create setting": 7, "gpu mode": 2, "sdk install package": 4, "client command": 9}
