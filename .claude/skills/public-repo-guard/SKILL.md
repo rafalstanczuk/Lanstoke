@@ -41,7 +41,9 @@ of this repository that git would commit, and before each `git commit`, `git pus
 each time, so no list of private words is kept in the repository and it works on every computer and
 for every person who clones it:
 
-- the project folders beside this clone and in the usual project folders
+- the project folders beside this clone and in the usual project folders (in a git worktree under
+  `.claude/worktrees/`, the other worktrees' folders: a commit message or merge names no worktree folder,
+  nor a branch named like one)
 - this machine's host name, account, the home paths of its accounts, its LAN addresses, git e-mail
 - `~/.ssh`: Host aliases, known hosts, the user@host of public keys (also those in gitignored folders here)
 - the local AVD names

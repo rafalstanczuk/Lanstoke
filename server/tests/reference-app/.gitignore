@@ -1,0 +1,9 @@
+# Build output, IDE and machine files of the reference app: never committed
+build/
+.gradle/
+.kotlin/
+.idea/
+local.properties
+*.iml
+# results lsk-client.sh pulls into a project (reference-suite.sh puts its own outside the clone)
+.lsk/

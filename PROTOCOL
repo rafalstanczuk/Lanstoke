@@ -1,0 +1,27 @@
+# Lanstoke's protocol: what a CLIENT and its SERVER say to each other (ROADMAP Step 2d). Read by lsk-ssh-gate and
+# lsk-job on the SERVER, by lsk-client.sh on a CLIENT: KEY=VALUE lines, never executed. How a number goes up:
+# CONTRIBUTING.md, "The protocol number". No number at all is protocol 1, Lanstoke from before this file, on either
+# side; every version serves it: only a declared number below the other side's lowest is refused.
+#
+# The SERVER's number, and the lowest number of a CLIENT's it serves (a CLIENT tells its number with the leading
+# word v=<n>, which the gate takes off)
+SERVER_PROTOCOL=2
+SERVER_ACCEPTS_MIN=1
+# The CLIENT's number, and the lowest number of a SERVER's it works with (ping's answer and help's last line end
+# with the SERVER's: protocol=<n> accepts=<n> features=<list>)
+CLIENT_PROTOCOL=2
+CLIENT_ACCEPTS_MIN=1
+# What the SERVER took on after protocol 1, as it announces it; a CLIENT sends a word of a feature only to a SERVER
+# that lists it, and refuses it here otherwise: v (the leading word v=<n>), state (the job), queue-no (queue=no in
+# gradle and test), setups (avd start ... setup=<name>, avd setup save), root (instrument and orchestrate ... root),
+# dismiss-dialogs (the device action), owner (a command's owner=<label> after its job word, jobs running and
+# owner=<label>, any-owner in avd stop, box stop and cancel), follow (the query follow <job-id>|owner=<label>: a job's
+# change lines as they come, which lsk-client.sh watch and wait read), errors (the job errors mine|client), jobs-kind
+# (jobs kind=<kind>[,<kind>...]), queue (the job, avd start ... queue=<min>), keep (avd keep <avd> [for=<min>]
+# [any-owner]; stops-in= of an AVD and the box; follow owner=<label> ... idle: an idle stop of that label's AVD said
+# once before it comes, and at the end how long each one still up runs), reserve (the job reserve emus|list|release)
+SERVER_FEATURES=v,state,queue-no,setups,root,dismiss-dialogs,owner,follow,errors,jobs-kind,queue,keep,reserve
+# Each side's protocol surface under its number, hashed (server/tests/protocol-surface.py records it, with --write,
+# once a number went up; protocol-surface.txt beside it holds the surface itself)
+SERVER_SURFACE=2:1d8fde699dde420d
+CLIENT_SURFACE=2:237387ecb045e5f8

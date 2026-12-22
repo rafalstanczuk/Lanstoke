@@ -3,20 +3,26 @@
 # Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
 """lsk-emud: runs INSIDE an AVD's own network namespace (S-3), started by lsk-job through lsk-netd and bwrap:
 
-    lsk-emud <dir> <adb> -- <emulator argv...>
+    lsk-emud <dir> <adb> --adb-fd <fd> --ctl-fd <fd> -- <emulator argv...>
 
-<dir> is the AVD's run folder: lsk-netd serves net.sock (its HTTP proxy) and dns.sock there.
-1. Starts the AVD's own adb server on <dir>/adb.sock (a UNIX socket, never TCP), without mDNS and refusing
-   kill-server; the namespace has no USB devices and no other emulator, so it sees only this AVD.
-2. Relays, inside the namespace: 127.0.0.1:5037 -> adb.sock (the emulator announces itself there),
+<dir> is the AVD's run folder, read-only here (S-10): lsk-netd made it, outside this view, with net.sock (its HTTP
+proxy) and dns.sock, and the listening sockets adb.sock and ctl.sock it passes in as the two file descriptors; then
+it sealed the folder. Nothing here can replace a socket there, or make one.
+0. Takes the DNS port (127.0.0.53:53) first: lsk-netd made ports from 53 unprivileged in this namespace before it let
+   anything run here. When it cannot (lsk-netd killed during its setup, and bwrap went on), the namespace was not set
+   up: nothing starts, exit 70.
+1. Starts the AVD's own adb server on adb.sock's descriptor (adb -L acceptfd:<fd>, a UNIX socket, never TCP), without
+   mDNS and refusing kill-server; the namespace has no USB devices and no other emulator, so it sees only this AVD.
+2. Relays, inside the namespace: 127.0.0.1:5037 -> adb.sock (the emulator announces itself there; only its
+   host:version and host:emulator:<its adb port> pass, S-10: nothing else in the namespace, the guest's way to the
+   namespace's loopback included, reaches the adb server's forward or reverse),
    127.0.0.1:3128 -> net.sock (the emulator's -http-proxy, which carries the guest's TCP), and DNS on
    127.0.0.53:53 -> dns.sock (the emulator's -dns-server). Nothing in the namespace reaches this host's own
    loopback or LAN: the guest's 10.0.2.2 is the namespace's loopback.
-3. Serves <dir>/ctl.sock for lsk-job: one line, one of the fixed words `kill`, `finger touch <1-10>`,
+3. Serves ctl.sock (its descriptor) for lsk-job: one line, one of the fixed words `kill`, `finger touch <1-10>`,
    `finger remove`, run on the emulator console inside the namespace (`adb emu` reaches the console from the
    client's side, which cannot get in here); the answer is the console's reply.
-4. Writes <dir>/ready once adb.sock answers, makes <dir> read-only (so no adb client can ever start a server
-   of its own on that path outside the namespace), then runs the emulator and exits with its code.
+4. Once adb.sock answers, runs the emulator (which gets neither descriptor) and exits with its code.
 """
 import os
 import re
@@ -63,30 +69,91 @@ def bridge(a, b):
     b.close()
 
 
-def tcp_relay(port, path):
+def recv_exact(conn, n):
+    data = b""
+    while len(data) < n:
+        part = conn.recv(n - len(data))
+        if not part:
+            return None
+        data += part
+    return data
+
+
+REFUSED = []
+
+
+def adb_first(conn, allowed):
+    """One adb request (4 hex digits of length, then the service): its bytes when it is one of allowed; else None,
+    after a FAIL answer (adb's own form) and a line in the log (the first 20)."""
+    conn.settimeout(10)
+    head = recv_exact(conn, 4)
+    body = (recv_exact(conn, int(head, 16)) if head and re.fullmatch(rb"[0-9a-fA-F]{4}", head)
+            and 0 < int(head, 16) <= 1024 else None)
+    conn.settimeout(None)
+    if body in allowed:
+        return head + body
+    if len(REFUSED) < 20:
+        REFUSED.append(1)
+        print(f"{time.strftime('%F %T')} lsk-emud: refused on 127.0.0.1:{ADB_PORT}: "
+              f"{(body or head or b'').decode('latin-1')[:120]!r}", flush=True)
+    msg = b"lsk-emud: only the emulator's own announcement passes here"
+    try:
+        conn.sendall(b"FAIL%04x" % len(msg) + msg)
+    except OSError:
+        pass
+    return None
+
+
+def tcp_relay(port, path, allowed=None):
+    """127.0.0.1:<port> -> <path>; with allowed (adb requests), only a connection whose first request is one of them."""
     srv = socket.socket()
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", port))
     srv.listen(64)
 
+    def one(conn):
+        try:
+            first = adb_first(conn, allowed) if allowed else b""
+        except (OSError, ValueError):
+            first = None
+        if first is None:
+            conn.close()
+            return
+        up = socket.socket(socket.AF_UNIX)
+        try:
+            up.connect(path)
+            up.sendall(first)
+        except OSError:
+            conn.close()
+            up.close()
+            return
+        bridge(conn, up)
+
     def serve():
         while True:
             conn, _ = srv.accept()
-            up = socket.socket(socket.AF_UNIX)
-            try:
-                up.connect(path)
-            except OSError:
-                conn.close()
-                up.close()
-                continue
-            threading.Thread(target=bridge, args=(conn, up), daemon=True).start()
+            threading.Thread(target=one, args=(conn,), daemon=True).start()
     threading.Thread(target=serve, daemon=True).start()
 
 
-def dns_relay(path):
-    """UDP queries on 127.0.0.53:53 -> dns.sock, one stream connection each (2-byte length framing)."""
+def dns_socket():
+    """127.0.0.53:53, bound: lsk-netd's setup made it unprivileged here; else why the namespace was not set up."""
     srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    srv.bind(DNS_ADDR)
+    try:
+        srv.bind(DNS_ADDR)
+        return srv, ""
+    except OSError as e:
+        srv.close()
+        try:
+            with open("/proc/sys/net/ipv4/ip_unprivileged_port_start") as f:
+                start = f.read().strip()
+        except OSError:
+            start = "?"
+        return None, f"port 53 refused ({e.strerror}), ports below {start} privileged"
+
+
+def dns_relay(path, srv):
+    """UDP queries on srv (127.0.0.53:53) -> dns.sock, one stream connection each (2-byte length framing)."""
 
     def one(query, client):
         try:
@@ -139,11 +206,8 @@ def console(port, command):
         return reply[-1] if reply else "OK: (the console closed)"
 
 
-def ctl_server(path, port):
-    srv = socket.socket(socket.AF_UNIX)
-    srv.bind(path)
-    os.chmod(path, 0o600)
-    srv.listen(8)
+def ctl_server(fd, port):
+    srv = socket.socket(fileno=fd)          # bound and listening: lsk-netd's, outside this view
 
     def one(conn):
         with conn:
@@ -179,8 +243,12 @@ def adb_answers(path):
 
 
 def main(argv):
-    if len(argv) < 4 or argv[2] != "--":
-        print("usage: lsk-emud <dir> <adb> -- <emulator argv...>", file=sys.stderr)
+    fds = {}
+    while len(argv) >= 4 and argv[2] in ("--adb-fd", "--ctl-fd") and argv[3].isdigit():
+        fds[argv[2]] = int(argv[3])
+        argv = argv[:2] + argv[4:]
+    if len(argv) < 4 or argv[2] != "--" or len(fds) != 2:
+        print("usage: lsk-emud <dir> <adb> --adb-fd <fd> --ctl-fd <fd> -- <emulator argv...>", file=sys.stderr)
         return 2
     d, adb, cmd = argv[0], argv[1], argv[3:]
     try:
@@ -188,43 +256,50 @@ def main(argv):
     except (ValueError, IndexError):
         print("lsk-emud: the emulator's argv has no -port N", file=sys.stderr)
         return 2
+    dns, why = dns_socket()                     # before anything starts: is this namespace set up?
+    if dns is None:
+        print(f"lsk-emud: this network namespace was not set up by lsk-netd ({why}), so nothing starts in it",
+              file=sys.stderr, flush=True)
+        return 70
     sock = os.path.join(d, "adb.sock")
-    tmp = d.rstrip("/") + ".tmp"                 # the adb server's log; outside <dir>, which turns read-only
+    tmp = d.rstrip("/") + ".tmp"                 # the adb server's log; outside <dir>, which is read-only
     os.makedirs(tmp, mode=0o700, exist_ok=True)
     env = {**os.environ, "ADB_MDNS": "0", "ADB_REJECT_KILL_SERVER": "1", "TMPDIR": tmp}
     env.pop("ADB_SERVER_SOCKET", None)
-    server = subprocess.Popen([adb, "-L", f"localfilesystem:{sock}", "server", "nodaemon"], env=env,
+    adb_fd = fds["--adb-fd"]
+    server = subprocess.Popen([adb, "-L", f"acceptfd:{adb_fd}", "server", "nodaemon"], env=env, pass_fds=(adb_fd,),
                               stdin=subprocess.DEVNULL, stdout=open(os.path.join(tmp, "adb-server.log"), "a"),
                               stderr=subprocess.STDOUT)
-    for _ in range(100):
-        if os.path.exists(sock) and adb_answers(sock):
-            break
-        if server.poll() is not None:
-            print(f"lsk-emud: the AVD's adb server exited ({server.returncode}); see {tmp}/adb-server.log",
-                  file=sys.stderr, flush=True)
+    os.close(adb_fd)                             # the adb server's now (lsk-netd keeps its own, outside)
+    try:                                         # every way out ends the adb server (a SIGKILL: the PID namespace's end)
+        for _ in range(100):
+            if os.path.exists(sock) and adb_answers(sock):
+                break
+            if server.poll() is not None:
+                print(f"lsk-emud: the AVD's adb server exited ({server.returncode}); see {tmp}/adb-server.log",
+                      file=sys.stderr, flush=True)
+                return 70
+            time.sleep(0.1)
+        else:
+            print("lsk-emud: the AVD's adb server did not answer in 10 s", file=sys.stderr, flush=True)
             return 70
-        time.sleep(0.1)
-    else:
-        print("lsk-emud: the AVD's adb server did not answer in 10 s", file=sys.stderr, flush=True)
-        server.kill()
-        return 70
-    tcp_relay(ADB_PORT, sock)
-    tcp_relay(PROXY_PORT, os.path.join(d, "net.sock"))
-    dns_relay(os.path.join(d, "dns.sock"))
-    ctl_server(os.path.join(d, "ctl.sock"), port)
-    with open(os.path.join(d, "ready"), "w") as f:
-        f.write(f"{os.getpid()}\n")
-    os.chmod(d, 0o500)
-    print(f"{time.strftime('%F %T')} lsk-emud: adb server on {sock}, relays up; starting the emulator", flush=True)
-    emu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
-    rc = emu.wait()
-    server.terminate()
-    try:
-        server.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        server.kill()
-    print(f"{time.strftime('%F %T')} lsk-emud: the emulator exited {rc}", flush=True)
-    return rc if rc >= 0 else 128 - rc
+        # the emulator's own requests (its libraries' strings: host:version, host:emulator:%d), its adb port = port + 1
+        tcp_relay(ADB_PORT, sock, allowed={b"host:version", f"host:emulator:{port + 1}".encode()})
+        tcp_relay(PROXY_PORT, os.path.join(d, "net.sock"))
+        dns_relay(os.path.join(d, "dns.sock"), dns)
+        ctl_server(fds["--ctl-fd"], port)
+        print(f"{time.strftime('%F %T')} lsk-emud: adb server on {sock}, relays up; starting the emulator", flush=True)
+        emu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+        rc = emu.wait()
+        print(f"{time.strftime('%F %T')} lsk-emud: the emulator exited {rc}", flush=True)
+        return rc if rc >= 0 else 128 - rc
+    finally:
+        if server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
 
 
 if __name__ == "__main__":

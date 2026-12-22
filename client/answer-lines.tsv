@@ -1,0 +1,197 @@
+# The lines a brief answer keeps (M-2). lsk-client.sh reads this file for a brief answer of a build, a test or an AVD's
+# boot (gradle, test, build, itest, device <avd> instrument|orchestrate, avd start, and run with those) and prints only:
+#   - a line that a keep pattern names,
+#   - of a boot's stage lines (M-6) the last, for a boot that did not end booted, before the line that ends it,
+#   - of an am instrument run's FAILED lines (M-5) 3 (2 when more failed), each with its reason while 180 bytes last,
+#   - the first ERR_BRIEF lines of the errors block and the first CRASH_BRIEF of the device crashes block (each
+#     block is told by its header's count), then one line that points to the rest,
+#   - one last line that counts what was left out and names _out/<job-id>/job.log, which holds all of it.
+# Every other line is left out: Gradle's and am instrument's own output, and the lines a drop pattern names.
+# client/tests/answer-lines.py reads every line lsk-job, lsk-server and the gate can send (say, print, _reply,
+# refuse) and fails while one of them is neither kept nor dropped here. A line is named by its text; a value that
+# leads it is read where the code shows its text (a variable of the same function, what a function returns). A line
+# that still starts with a value is named by its site (@<file>.<function>:<the value's name>), which a brief answer
+# never keeps: such a line is dropped, a block's (its header decides), or in an answer brief leaves whole. So a new
+# line is decided here, or the tests fail. A later step adds its own line prefixes here, as keep or drop.
+#
+# keep|drop <TAB> pattern (an ERE, matched from the line's start; no \d \s \w and no {n}: awk on every CLIENT)
+#   <TAB> what the line is
+# drop|block|whole <TAB> @site <TAB> what the line is: left out; the lines of the errors or the crash block (its
+#   function says the block's header); in an answer brief leaves whole (never a site of gradle.py, emu.py or
+#   device_logs_save, which serve brief answers)
+#
+# ---- the verdict and the frame of every answer
+keep	ACK 	a job's id: the first line of a job
+keep	QUEUED 	waiting: for a lock (its holder, how long), or in line for a Gradle or AVD slot (M-9: its place, when it may start, what runs and waits before it)
+keep	REFUSE 	a refusal by lsk-job, lsk-server or the gate
+keep	DOWN 	lsk-server is not running on the SERVER
+keep	HUNG 	lsk-server's process runs on the SERVER but does not answer (its heartbeat)
+keep	ERROR 	lsk-job or lsk-server failed
+keep	RESULT 	the verdict
+keep	detail: results in workspace 	where the results are on the SERVER
+# ---- a build's own lines (gradle.py)
+keep	artifact: 	an APK or AAR built now, with its sha256
+keep	apk from an earlier job 	an APK this build did not make
+keep	tests: 	tests run and failed, the failed by name; left out of a brief answer whose FAILED lines named every failure
+keep	tested builds, installed on 	what am instrument tested
+keep	errors \(	the errors block's header; its first ERR_BRIEF lines follow, then a pointer
+block	@gradle.do_gradle:join	the errors block (the first ERR_BRIEF lines of it)
+keep	missing on 	an SDK package the build needs and the SERVER lacks
+keep	missing: jdk 	a JDK the build needs and the box lacks
+keep	hint: 	what to change, after a failure
+keep	java home: 	the project pins a JDK the box lacks
+keep	note: 	another job of the same CLIENT builds in the same box; or, on an AVD start, another owner's AVD window (M-10)
+keep	building again, now that 	the build ran again after an SDK install
+keep	your box ran on 	the box restarted on another network
+keep	your box runs on 	the box runs on a network from before
+drop	env: 	the environment the build got
+drop	workers: 	Gradle's worker count
+drop	box for 	the box started (a cold Gradle daemon)
+drop	hashes: 	what hashing the APKs cost
+keep	replace: 	install=replace uninstalled an app signed with another key
+# ---- an AVD for a test (emu.py)
+keep	avd [^ ]+ booted as 	the AVD a test runs on, its boot time, whether it settled (L-31), network= and modem= (L-28), and notes
+keep	avd [^ ]+ already running as 	the AVD a test runs on
+keep	avd [^ ]+: the emulator found a lock 	an AVD stopped hard before
+keep	a 'not responding' dialog of 	a dialog over the screen was closed before the test
+keep	stopped your idle box to free memory 	the box stopped for an AVD
+drop	starting avd 	the AVD starts (the booted line follows)
+drop	avd [^ ]+ stage=	a boot reached a stage, said once a stage, adb-unauthorized again when its refuse-at moved (M-6): in the full answer and state; a brief one shows only the last, of a boot that did not end booted
+drop	booting avd 	an AVD boots writable once (avd uninstall)
+drop	wiping avd 	an AVD is wiped (avd wipe)
+# ---- device logs (devices.py)
+keep	device logs: 	none, timed out, or where logcat.txt and crash.txt are
+keep	device crashes \(	the crash block's header; its first CRASH_BRIEF lines follow, then a pointer
+block	@devices.device_logs_save:join	the crash block (the first CRASH_BRIEF lines of it)
+keep	screenshots: [^ ]+ null \(busy\)$	the run's logcat: UiAutomation's screenshots that came back null, its 1 s wait run out in a busy guest (L-32)
+drop	tests=[^ ]+ failed=	a test run's progress at each tenth of its tests (M-5): in the full answer and state; no room in a brief one
+keep	FAILED 	a test that failed, said at once with its stack's first line, 5 at most (M-5): a brief answer shows 3 (2 when more failed), with their reasons while 180 bytes last, else their names
+drop	\+[^ ]+ more failed: 	after a run: how many more failed than were said one by one (M-5)
+# ---- an SDK package the build needed, installed now (sdk.py)
+keep	the build needs [^ ]+, which 	the SERVER installs a package the build needs
+keep	[^ ]+: installed$	a package installed
+keep	[^ ]+: already installed$	a package that was there
+keep	[^ ]+: being installed on 	a package another install is writing
+keep	[^ ]+: an unfinished install 	a package an earlier install left half
+keep	[^ ]+: not installed now: 	a package not installed, and why
+keep	[^ ]+ could not be installed here$	a package the SERVER cannot install
+keep	not installed: the SDK has 	the install ended without the package
+drop	@sdk.sdk_install:join	the SDK tool's last lines
+# ---- am instrument's own lines: not lsk-job's, kept by name
+keep	INSTRUMENTATION_FAILED	the runner did not start (an older form)
+keep	android.util.AndroidException: INSTRUMENTATION_FAILED	the runner did not start
+keep	INSTRUMENTATION_STATUS: Error=	why it did not start (no such instrumentation)
+keep	INSTRUMENTATION_ABORTED	the run was cut short
+keep	INSTRUMENTATION_RESULT: shortMsg=	why the run ended (a crash)
+keep	Error: Unable to find instrumentation 	no such instrumentation on the AVD
+#
+# ---- answers that brief leaves whole (queries, device actions, avd, sdk, box, clean, update); decided all the same,
+#      so that a later step can cut them too
+whole	@devices.device:out	what adb said for a device action
+keep	screenshot: the (first|second) capture was not an image	device screenshot: a capture that was no PNG, taken again; twice: the job fails
+whole	@devices.install_apk:note	the replace line (device install)
+whole	@devices.install_apk:out	what adb said for device install
+keep	PONG 	ping
+keep	lsk-job md5 	help: lsk-job's hash
+keep	lsk-server commit 	help, update: the commit the SERVER runs
+whole	@dispatch.main:HELP	help
+keep	[^ ]+  \((pushed |push time unknown)	projects: one project
+keep	[^ ]+  (running [^ ]+ peer=|running for |stopped  )	avd list: one AVD
+keep	emulator:? 	avd list, status: the emulator tool and the AVDs that run
+whole	@dispatch.main:join	avd log, log: the lines asked for
+whole	@dispatch.main:txt	sdk list
+keep	system images installed on 	avd images
+keep	can be downloaded by avd create 	avd images
+keep	device profiles \(device=\): 	avd images
+keep	downloading [^ ]+ into 	avd create downloads a system image
+keep	created avd 	avd create
+keep	deleted avd 	avd delete
+keep	wiped avd 	avd wipe
+keep	uninstalled [^ ]+ from avd 	avd uninstall
+keep	stopped [^ ]+$	avd stop
+keep	[^ ]+ was not running$	avd stop
+keep	avd [^ ]+ kept, 	avd keep (M-11): the AVD's idle stop, as it is now
+keep	reaped idle emulator 	jobs: an AVD idle too long was stopped
+keep	cancel sent to 	cancel
+keep	removed 	clean, forget: what went
+keep	kept the box's /tmp 	clean
+keep	cleared the box's /tmp 	clean
+keep	box stop sent; 	box stop
+keep	box stopped \(	box stop
+keep	box was not running$	box stop
+whole	@jobs.jobs_list:join	jobs
+drop	@jobs.server_view:line	lsk-server.sh state (M-16): the SERVER user's view of every CLIENT; never a CLIENT's answer
+whole	@overview.errors_view:join	errors mine|client (M-12): one line an entry, newest first
+keep	host: 	status
+keep	mem MB: 	status
+keep	box /tmp: 	status
+keep	lsk-job: 	status
+keep	jdks the box sees 	status
+keep	sdk: 	status
+keep	sdk auto install: 	status
+keep	update from CLIENTs: 	status
+keep	sandbox: 	status
+keep	network: 	status
+keep	avds: 	status
+keep	local use \(this host's own 	status
+keep	lock [^ ]+: held by 	status
+keep	your projects: 	status
+keep	capacity: 	status: the capacity line
+keep	java: 	status
+keep	sdk command-line tools: 	status
+keep	the SDK's AVD tool is missing: 	status, avd list: no AVD tool binary in the SDK (a boot's refusal says it too)
+keep	lsk-server: 	status
+keep	avd create: 	status, avd images: what avd create may make
+keep	errors 24h: 	status: the refusals, failures and crashes of the last day, yours and all CLIENTs' (M-12)
+keep	already at [^ ]+, the newest commit 	update: nothing to do
+keep	updated [^ ]+ from [^ ]+ to 	update: what moved
+drop	  	update: one commit under the line before (Gradle's indented lines look the same)
+keep	running boxes keep the old lsk-boxd 	update
+keep	the installer changed 	update
+keep	lsk-server restarts in 	update
+keep	the next request runs the new code 	update
+#
+# ---- what a run had (Step 2), stops and AVD setups (Step 4)
+keep	load: 	the host's load over the run (L-36)
+keep	root: 	adbd's root state at the end of a run with root (D-13)
+keep	[^:]+: stopped after 	the SDK tool stopped: stalled or too long (L-27)
+keep	left behind: 	what a stopped SDK request left in the SDK
+drop	[^:]+: [^,]+ so far, 	the SDK tool's progress while it runs
+keep	your setups: 	avd list: this CLIENT's saved AVD setups (D-3)
+keep	setup [^ ]+ saved	a saved AVD setup (D-3)
+keep	quiet: 	the job's watcher: nothing of the run moved for LSK_WATCH_QUIET_MIN (W-1)
+keep	moving again: 	the job's watcher: a quiet run moves again (W-1)
+#
+# ---- state (Step 2c, M-4): one line per job, AVD and box of the caller, then the cursor
+keep	job [^ ]+ (running, |died: |[^ ]+ [^ ]+, ended )	state: a job of yours: running (its watcher's word, phase, quiet time, ETA), died or ended
+keep	no job of yours running 	state: none running or ended in the last hour
+keep	avd [^ ]+ running as [^ ]+ for 	state: an AVD of yours
+keep	avd [^ ]+ booting as [^ ]+ for 	state: an AVD of yours while it boots: its stage, since when, when an unauthorized one is refused (M-6)
+keep	box: (running|stopped)	state: your box
+keep	cursor: 	state: its cursor alone (state after=<cursor>: only what changes after it), then this CLIENT's AVD windows
+#
+# ---- queue (M-9): a line for the Gradle slots, one for the AVD slots
+keep	queue (gradle|emus) 	queue: the Gradle or AVD slots, what runs, what waits in line and when it may start (M-9)
+#
+# ---- reserve (M-10): AVD windows; another owner's avd start says a note: line (above)
+keep	RESERVED 	reserve emus: the window made: its number, its times (the SERVER's clock), its owner and note, when it ends unused
+keep	released 	reserve release, or avd stop of the AVD started in a window: that window ended
+keep	reserved( |: )	reserve list: how many more windows than it names
+whole	@reserve.show_list:field	reserve list: a window (another CLIENT's as its times and emus=<n> alone; where one of yours stands)
+keep	reserve: LSK_RESERVE=	reserve list: what a window binds on the SERVER
+keep	no AVD window reserved 	reserve list: none
+#
+# ---- follow (M-3 step 2): what lsk-server sends a watch or a wait; its first line FOLLOWING; each job's change lines
+# (written by its lsk-job into jobs/<id>.changes), to the RESULT line it writes there last, or that it died (above);
+# while nothing changes, an empty line a minute (the CLIENT reads past it); follow owner=<label>: its last line
+drop	FOLLOWING 	follow: its first line, the SERVER took it (the CLIENT reads it, never prints it)
+keep	job [^ ]+ (phase=|tasks=|tests=|failed=|stalled |late |stage=|pos=)	follow: a change of a job: its phase, a tenth of its tasks or tests, a failed test, a stall, late, its AVD's stage, its place in a line (M-9)
+keep	no job of owner=	follow owner=<label>: none of that label runs (its last line)
+keep	avd [^ ]+ idle=[^ ]+ stops-in=	follow owner=<label> (M-11): an AVD that label started idles out soon: once an idle period, said by lsk-server from the reaper's note, no job's line
+#
+# ---- other CLIENTs as counts (Step 2b, S-8)
+keep	other CLIENTs: 	status, jobs: another CLIENT's work as counts
+#
+# ---- the reach barrier (Step 2b, S-10)
+keep	reach barrier: 	status: whether each box and AVD is checked before it starts, and the last check
+keep	adb: refused in the box 	an adb request of the build that the box refused (forward, reverse, a server command)

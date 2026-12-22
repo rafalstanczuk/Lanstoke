@@ -19,6 +19,7 @@ cp "$SRC/lib/lsk_setup.py" "$R/lib/"
 cp "$SRC/server/install.sh" "$SRC/server/lsk-ssh-gate" "$R/server/"
 cp "$SRC/server/tools/hold" "$R/server/tools/"
 cp "$SRC/client/install.sh" "$SRC/client/lsk-client.sh" "$R/client/"
+cp "$SRC/PROTOCOL" "$R/"
 cp -r "$SRC/client/skills/lsk-android-remote" "$R/client/skills/"
 # the lsk-job stub; while install.sh setup makes an order (LSK_ASKED_BY set), a CLIENT asks for another one
 printf '#!/usr/bin/env bash\necho "LSK_PEER=$LSK_PEER $*" >> "%s/lsk-job.log"\n[[ -n "${LSK_ASKED_BY:-}" ]] && echo "avd create late1 system-images/android-34/google_apis/x86_64  # a CLIENT'"'"'s test AVD; asked by late (late) 2026-12-11 23:59" >> "$HOME/lsk/setup-requests.txt"\nexit 0\n' "$S" > "$R/server/lsk-job"
@@ -59,10 +60,11 @@ if [[ "\$*" == *PubkeyAuthentication=no* ]]; then     # the SERVER's password-lo
   exit 255
 fi
 [[ -e "$S/accepted" ]] || { echo "acct@127.0.0.1: Permission denied (publickey)." >&2; exit 255; }
+[[ -e "$S/downlive" ]] && { echo "DOWN lsk-server is running but did not answer: connection refused (ECONNREFUSED) (its process 4242). Jobs already running go on. Why: ~/lsk/logs/errors.log on the SERVER; if it stays so, ask the SERVER's user to restart it (SERVER: server/lsk-server.sh restart)"; exit 3; }
 [[ -e "$S/down" ]] && { echo "DOWN lsk-server is not running on this host: it was stopped (lsk-server.sh stop) or never started. Ask the SERVER's user to start it (SERVER: server/lsk-server.sh start)"; exit 3; }
 case "\${@: -1}" in                                       # lsk-client.sh jobs
-  ping)   echo "PONG srv";;
-  help)   printf '%s\n' "jobs: ..." "lsk-server commit \$(cat "$S/commit")";;
+  ping)   echo "PONG srv\$(cat "$S/announce" 2>/dev/null)";;          # announce: its protocol (ROADMAP Step 2d)
+  help)   printf '%s\n' "jobs: ..." "lsk-server commit \$(cat "$S/commit")\$(cat "$S/announce" 2>/dev/null)";;
   status) printf '%s\n' "lsk-server on srv" "local use (this host's own emulators, Gradle, Claude holders): checked with /h/hold";;
 esac
 EOF
@@ -105,7 +107,7 @@ bad()  { echo "FAIL $1"; fails=$((fails + 1)); }
 run() {
   local home="$1" answers="$2" side="$3"; shift 3
   printf '%s' "$answers" > "$T/answers"
-  env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_AVD_HOME -u LSK_HOME -u LSK_CONF -u SSH_CONNECTION -u JAVA_HOME \
+  env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_AVD_HOME -u LSK_HOME -u LSK_CONF -u SSH_CONNECTION -u JAVA_HOME -u CLAUDE_CONFIG_DIR \
       HOME="$home" PATH="$B:$PATH" LSK_SETUP_JAVA="$T/jvm/17/bin/java" LSK_SETUP_BOX_RO="/usr/ /opt/ $T/" \
       LSK_HOST_KEY="$T/ssh_host_ed25519_key.pub" \
       LSK_SETUP_JVM_DIR="$T/jvm" LSK_SETUP_KVM_DEV="$T/kvm" \
@@ -169,6 +171,13 @@ if ls "$H/.ssh"/authorized_keys.bak.* >/dev/null 2>&1; then pass "SERVER: author
 [[ -d "$H/lsk/ws/newpc/_out" ]] && pass "SERVER: workspace of the new CLIENT" || bad "SERVER: no workspace for newpc"
 has "SERVER: password login turned off through sudo" "sudo tee /etc/ssh/sshd_config.d/00-no-password.conf" "$S/sudo.log"
 [[ "$(stat -c %a "$AK")" == 600 ]] && pass "SERVER: authorized_keys mode 600" || bad "SERVER: authorized_keys mode $(stat -c %a "$AK")"
+# M-19: the live status page is named in one line, never started, never set to start by itself
+line "SERVER install: the live status page named, off" "SERVER       Live status page: server/lsk-server.sh view (off until you run it)" "$T/out"
+hasnt "SERVER install: no question about the live status page" "[Ll]ive (status page|view)" "$T/tty"
+hasnt "SERVER install: lsk-server.sh view never run" "^view" "$S/lsk-server.log"
+auto="$(find "$H/.config/systemd" "$H/.config/autostart" "$H/.local/share/systemd" -type f 2>/dev/null; ls "$H/lsk/view.json" 2>/dev/null)"
+if [[ -z "$auto" ]] && ! pgrep -f "$R/lib/lsk-view.py" > /dev/null; then pass "SERVER install: no viewer runs, no autostart, no view state"
+else bad "SERVER install: a viewer or its autostart: $auto $(pgrep -af "$R/lib/lsk-view.py")"; fi
 
 # 2. check changes nothing and asks nothing
 ak="$(sum "$AK")"; cf="$(sum "$R/lsk.local.conf")"; sl="$(sum "$S/sudo.log")"; nb="$(ls "$H/.ssh" | wc -l)"
@@ -189,12 +198,17 @@ same "SERVER install again: authorized_keys unchanged" "$AK" "$ak"
 
 # 3b. a running server: restarted when lsk.local.conf (or its code) is newer than it, else left alone
 P="$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
-python3 -I -c 'import http.server, sys
+# the stand-in server runs from a file named lsk-server.py: the installer takes server.pid's process for the server only
+# when its command line names that
+mkdir -p "$T/fakesrv"; cat > "$T/fakesrv/lsk-server.py" <<'PY'
+import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"PONG srv")
     def log_message(self, *a): pass
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' "$P" & PONG=$!
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+python3 -I "$T/fakesrv/lsk-server.py" "$P" & PONG=$!
 sleep 0.5
 echo "$PONG" > "$H/lsk/server.pid"; touch -d '1 hour ago' "$H/lsk/server.pid"
 echo "lsk_port = $P" >> "$R/lsk.local.conf"      # keys in any case
@@ -203,11 +217,23 @@ run "$H" "n
 " server install
 expect "SERVER install: settings newer than the running server: restarted" 0 "lsk.local.conf changed since it started" "server restarted" "server: running, answers"
 has "SERVER: restart through lsk-server.sh" "^restart$" "$S/lsk-server.log"
+hasnt "SERVER install with the server running: lsk-server.sh view never run" "^view" "$S/lsk-server.log"
 touch "$H/lsk/server.pid"; : > "$S/lsk-server.log"
 run "$H" "n
 " server install
 expect "SERVER install: nothing newer: left running" 0 "server: running, answers"
 [[ ! -s "$S/lsk-server.log" ]] && pass "SERVER: no restart when nothing changed" || bad "SERVER: restarted for nothing: $(cat "$S/lsk-server.log")"
+# server.pid naming a live process that is not lsk-server (its pid given to another since): not the server, never
+# reported running, restarted or stopped (a server answering on the port all the same)
+sleep 60 & NOTSRV=$!; echo "$NOTSRV" > "$H/lsk/server.pid"; touch -d '1 hour ago' "$H/lsk/server.pid"
+run "$H" "" server check
+expect "SERVER check: server.pid naming another live process: not running" 0 "server: not running"
+: > "$S/lsk-server.log"
+run "$H" "n
+" server install
+has "SERVER install: server.pid naming another process: start, not restart" "^start$" "$S/lsk-server.log"
+kill -0 "$NOTSRV" 2>/dev/null && pass "SERVER: the process server.pid wrongly names is left alone" || bad "SERVER: signalled a process that is not lsk-server"
+kill "$NOTSRV" 2>/dev/null; wait "$NOTSRV" 2>/dev/null
 kill "$PONG"; rm -f "$H/lsk/server.pid"
 sed -i '/^lsk_port = /d' "$R/lsk.local.conf"; ak="$(sum "$AK")"
 
@@ -225,7 +251,7 @@ ak="$(sum "$AK")"
 
 # 3b3. sizing: check only reports it; install proposes it once, from the CPUs and memory, and saves it
 run "$H" "" server check
-expect "SERVER check: sizing proposed, not saved" 0 "sizing: install proposes LSK_GRADLE_WORKERS=[0-9]+ LSK_MAX_EMUS=[0-9]+ LSK_MAX_GRADLE=[12] "
+expect "SERVER check: sizing proposed, not saved" 0 "sizing: install proposes LSK_GRADLE_WORKERS=[0-9]+ LSK_MAX_EMUS=[0-9]+ LSK_MAX_GRADLE=[12] LSK_CPUS_PER_AVD=[1-4] "
 hasnt "SERVER check: sizing not saved" "^LSK_MAX_EMUS=" "$R/lsk.local.conf"
 run "$H" "n
 y
@@ -234,9 +260,10 @@ has "SERVER install: sizing asked" "SERVER \\? +sizing from this SERVER \\([0-9]
 has "SERVER install: workers saved after a y" "^LSK_GRADLE_WORKERS=[0-9]+$" "$R/lsk.local.conf"
 has "SERVER install: AVDs at once saved after a y" "^LSK_MAX_EMUS=[1-4]$" "$R/lsk.local.conf"
 has "SERVER install: Gradle jobs at once saved after a y" "^LSK_MAX_GRADLE=[12]$" "$R/lsk.local.conf"
+has "SERVER install: CPUs per AVD saved after a y (L-29)" "^LSK_CPUS_PER_AVD=[1-4]$" "$R/lsk.local.conf"
 run "$H" "n
 " server install --no-start
-expect "SERVER install: sizing set, reported" 0 "sizing: LSK_GRADLE_WORKERS=[0-9]+ LSK_MAX_EMUS=[0-9]+ LSK_MAX_GRADLE=[12] in lsk.local.conf"
+expect "SERVER install: sizing set, reported" 0 "sizing: LSK_GRADLE_WORKERS=[0-9]+ LSK_MAX_EMUS=[0-9]+ LSK_MAX_GRADLE=[12] LSK_CPUS_PER_AVD=[1-4] in lsk.local.conf"
 hasnt "SERVER install: sizing set, not asked again" "sizing from this SERVER" "$T/tty"
 sed -i '/^LSK_MAX_GRADLE=/d' "$R/lsk.local.conf"; sed -i 's/^LSK_MAX_EMUS=.*/lsk_max_emus=1/' "$R/lsk.local.conf"
 run "$H" "n
@@ -250,6 +277,24 @@ out="$(LSK_CONF="$T/cs.conf" python3 -I -B -c 'import sys; sys.path.insert(0, sy
 m.conf_set({"LSK_HOLD": "off"}); print(m.read_conf()["LSK_HOLD"])' "$R/lib" 2>&1)"
 [[ "$out" == *off && "$(cat "$T/cs.conf")" == $'# mine\nLSK_HOLD=off\nLSK_PORT=1\nLSK_HOLD=off' ]] \
   && pass "conf: conf_set takes a key in any case, sets each line of it, adds none" || bad "conf_set: $out / $(tr '\n' '|' < "$T/cs.conf")"
+# L-29: the CPUs counted per AVD, from the CPUs measured (LSK_SETUP_CPUS stands for them): 1 below 4, else a quarter,
+# 2 to 4; AVDs at once no more than that rule admits (a first one, then one more only with a build's room beside them)
+# nor the memory (64 GB here, then 10 GB); one AVD and a build beside it fit from 2 CPUs
+out="$(python3 -I -B -c 'import os, sys; sys.path.insert(0, sys.argv[1]); import lsk_setup as m
+for gb, cpus in ((64, (1, 2, 3, 4, 6, 8, 12, 16, 64)), (10, (16,))):
+    m.mem_total_gb = lambda gb=gb: gb
+    for n in cpus:
+        os.environ["LSK_SETUP_CPUS"] = str(n); p, said = m.sizing_proposal(); per = p["LSK_CPUS_PER_AVD"]
+        print(n, per, p["LSK_MAX_EMUS"], "avd+build" if 2 * per <= n else "-", said.split(",")[0])' "$R/lib" 2>&1)"
+[[ "$out" == $'1 1 1 - 1 CPUs\n2 1 1 avd+build 2 CPUs\n3 1 2 avd+build 3 CPUs\n4 2 1 avd+build 4 CPUs\n6 2 2 avd+build 6 CPUs\n8 2 3 avd+build 8 CPUs\n12 3 3 avd+build 12 CPUs\n16 4 3 avd+build 16 CPUs\n64 4 4 avd+build 64 CPUs\n16 4 1 avd+build 16 CPUs' ]] \
+  && pass "sizing: LSK_CPUS_PER_AVD and LSK_MAX_EMUS proposed from the CPUs and memory, coherent with the CPU rule" \
+  || bad "sizing, CPUs per AVD and AVDs at once: $(tr '\n' '|' <<< "$out")"
+sed -i '/^LSK_CPUS_PER_AVD=/d' "$R/lsk.local.conf"
+EXTRA_ENV="LSK_SETUP_CPUS=16" run "$H" "n
+y
+" server install --no-start
+has "SERVER install: a 16-CPU SERVER is proposed 4 CPUs per AVD" "sizing from this SERVER \\(16 CPUs[^)]*\\): LSK_CPUS_PER_AVD=4 \\(" "$T/tty"
+has "SERVER install: CPUs per AVD saved after a y" "^LSK_CPUS_PER_AVD=4$" "$R/lsk.local.conf"
 
 # 3b4. sshd without an ed25519 host key: check reports it; install offers sudo ssh-keygen -A after asking
 EXTRA_ENV="LSK_HOST_KEY=$T/no_host_key.pub" run "$H" "" server check
@@ -480,10 +525,23 @@ git -C "$R" rev-parse --short=7 HEAD > "$S/commit"
 export LSK_ADDR=127.0.0.1 LSK_MDNS=localhost
 
 # 8. a first install: name, key, key to the repo, host key from the repo, links; the SERVER has not
-#    accepted the key yet, so it ends with what to do there
+#    accepted the key yet, so it ends with what to do there. Claude Code's settings (M-14 b, c): a file of the
+#    person's own, with 4-space indents; the SessionStart hook answered y, the Stop hook n
+mkdir -p "$C/.claude"; cat > "$C/.claude/settings.json" <<'EOF'
+{
+    "model": "opus",
+    "permissions": {"allow": ["Bash(ls:*)"]},
+    "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hi"}]}],
+              "SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "echo ś"}]}]},
+    "statusLine": {"type": "command", "command": "~/.claude/statusline.sh"}
+}
+EOF
+cp "$C/.claude/settings.json" "$T/settings.before"
 run "$C" "mypc
 y
 $C/proj/.claude/skills
+y
+n
 " client install
 expect "CLIENT install, key not accepted yet: says what to do on the SERVER" 1 "key: made" "keys/peers/mypc.pub written" \
   "committed keys/peers/mypc.pub" "pinned as srv-lsk" "server/install.sh update"
@@ -500,15 +558,58 @@ line "CLIENT: host key pinned under the alias" "srv-lsk ssh-ed25519 $(blob "$HOS
 [[ "$(readlink "$C/.local/bin/lsk-client.sh")" == "$R/client/lsk-client.sh" ]] && pass "CLIENT: lsk-client.sh linked" || bad "CLIENT: lsk-client.sh link"
 ls "$C/.local/bin"/lsk-client.sh.bak.* >/dev/null 2>&1 && pass "CLIENT: the old copy is kept as .bak" || bad "CLIENT: old copy lost"
 [[ -e "$C/proj/.claude/skills/lsk-android-remote/SKILL.md" ]] && pass "CLIENT: skill linked where asked" || bad "CLIENT: skill link"
+# the whole folder arrives: SKILL.md sends a session to the files beside it (reference.md, results.md)
+miss=""; n=0
+for f in "$SRC"/client/skills/lsk-android-remote/*; do
+  n=$((n + 1)); cmp -s "$f" "$C/proj/.claude/skills/lsk-android-remote/$(basename "$f")" || miss+=" $(basename "$f")"
+done
+[[ -z "$miss" && $n -ge 3 ]] && pass "CLIENT: every file of the skill's folder arrives through the link ($n)" \
+  || bad "CLIENT: the skill's folder: missing or different through the link:${miss:- (only $n files)}"
+# M-14 (b, c): each hook offered on its own; y added the SessionStart one, n left the Stop one out (and is kept, so a
+# second install does not ask); the person's settings kept as they were, only extended, in their indentation
+has "CLIENT: the SessionStart hook offered" "add a SessionStart hook: .* to $C/.claude/settings.json\? \[y/N\]" "$T/tty"
+has "CLIENT: the Stop hook offered on its own" "add a Stop hook: .* to $C/.claude/settings.json\? \[y/N\]" "$T/tty"
+expect "CLIENT install: y adds the SessionStart hook, n not the Stop one" 1 \
+  "done +Claude Code SessionStart hook added to $C/.claude/settings.json: lsk-client.sh brief 2>/dev/null; exit 0" \
+  "Claude Code Stop hook: not added"
+has "CLIENT conf: the Stop hook's n kept" "^LSK_STOP_HOOK=no$" "$R/lsk.local.conf"
+if python3 -I - "$T/settings.before" "$C/.claude/settings.json" <<'EOF'
+import json, sys
+a, b = (json.load(open(f, encoding="utf-8")) for f in sys.argv[1:3])
+added = b["hooks"]["SessionStart"].pop()
+assert added == {"hooks": [{"type": "command", "command": "lsk-client.sh brief 2>/dev/null; exit 0", "timeout": 10}]}, added
+assert a == b and list(a) == list(b), (a, b)                  # all else as it was, keys in their order
+assert "Stop" not in b["hooks"]
+EOF
+then pass "CLIENT: the settings file kept, its SessionStart hooks extended by one, no Stop hook"
+else bad "CLIENT: the settings file: $(cat "$C/.claude/settings.json")"; fi
+grep -q '^    "model": "opus",$' "$C/.claude/settings.json" && grep -q '"echo ś"' "$C/.claude/settings.json" \
+  && pass "CLIENT: the settings file keeps its 4-space indents and its letters" || bad "CLIENT: settings rewritten: $(head -3 "$C/.claude/settings.json")"
+st_sum="$(sum "$C/.claude/settings.json")"
 
 # 9. the SERVER accepted the key: install again asks nothing and reaches it
 touch "$S/accepted"; git -C "$R" rev-parse --short=7 HEAD > "$S/commit"
 run "$C" "" client install
-expect "CLIENT install after acceptance: ready" 0 "SERVER srv answers: PONG" "same commit" "checked with" "this CLIENT is ready"
+expect "CLIENT install after acceptance: ready" 0 "SERVER srv answers: PONG" "same commit" "checked with" "this CLIENT is ready" \
+  "protocols fit: yes; this CLIENT sends it no protocol word"
+hasnt "CLIENT install again: neither hook asked about again (one there, one declined)" "hook" "$T/tty"
+same "CLIENT install again: Claude Code's settings unchanged" "$C/.claude/settings.json" "$st_sum"
+echo " protocol=3 accepts=3 features=v,state" > "$S/announce"; run "$C" "" client check
+expect "CLIENT check: a SERVER that serves only newer CLIENTs fails, naming the CLIENT to update" 1 \
+  "protocols fit: no: this CLIENT speaks Lanstoke protocol [0-9]+; the SERVER \(protocol 3\) serves CLIENTs of protocol 3 and later. Update the CLIENT"
+echo " protocol=3 accepts=1 features=v,state" > "$S/announce"; rm -f "$C/.cache/lsk/srv-lsk.protocol"; run "$C" "" client check
+expect "CLIENT check: a newer SERVER that serves this CLIENT fits" 0 "protocols fit: yes; this CLIENT tells it its number \(v=[0-9]+\)"
+hasnt "CLIENT check: the announcement is not kept (check writes nothing)" . "$C/.cache/lsk/srv-lsk.protocol"
+rm -f "$S/announce"
 hasnt "CLIENT install again: asks nothing" "CLIENT \?" "$T/tty"
 touch "$S/down"; run "$C" "" client check
 expect "CLIENT check: a stopped lsk-server (DOWN) is named" 1 "Lanstoke is not running there"
 rm -f "$S/down"
+touch "$S/downlive"; run "$C" "" client check
+expect "CLIENT check: a running lsk-server that did not answer is never called stopped" 1 \
+  'Lanstoke runs there but did not answer \(connection refused \(ECONNREFUSED\) \(its process 4242\)' "errors.log says why"
+hasnt "CLIENT check: ... not 'not running'" "Lanstoke is not running there" "$T/out"
+rm -f "$S/downlive"
 
 # 10. check: changes nothing; a SERVER on another commit is reported
 cf="$(sum "$R/lsk.local.conf")"; kh="$(sum "$C/.ssh/known_hosts")"; n="$(git -C "$R" rev-list --count HEAD)"
@@ -516,6 +617,61 @@ echo 0000000 > "$S/commit"
 run "$C" "" client check
 expect "CLIENT check: exit 0, names the commit difference" 0 "SERVER runs 0000000"
 expect "CLIENT check: the Claude skill's hook (from its frontmatter)" 0 "Claude skill hook: before a session's first Bash command, once: lsk-client.sh update --hook"
+expect "CLIENT check: Claude Code's SessionStart hook there, the Stop hook declined" 0 \
+  "ok +Claude Code SessionStart hook: in $C/.claude/settings.json \(lsk-client.sh brief;" \
+  "Claude Code Stop hook: not in $C/.claude/settings.json \(declined: client/install.sh --reconfigure offers it again\)"
+same "CLIENT check: Claude Code's settings unchanged" "$C/.claude/settings.json" "$st_sum"
+# a settings file that is no JSON object Claude Code reads: refused with why, left as it is, nothing asked
+mkdir -p "$T/brokencfg"; printf '%s\n' '{"hooks": {"SessionStart": [' > "$T/brokencfg/settings.json"; bk="$(sum "$T/brokencfg/settings.json")"
+EXTRA_ENV="CLAUDE_CONFIG_DIR=$T/brokencfg" run "$C" "y
+y
+" client install
+expect "CLIENT install, broken settings: refused with why, the install goes on" 0 \
+  "warn +Claude Code settings: $T/brokencfg/settings.json is not valid JSON \(.*\): left as it is" "this CLIENT is ready"
+same "CLIENT install, broken settings: the file untouched" "$T/brokencfg/settings.json" "$bk"
+hasnt "CLIENT install, broken settings: no hook asked about" "hook" "$T/tty"
+printf '%s\n' '{"hooks": {"Stop": {"command": "x"}}}' > "$T/brokencfg/settings.json"; bk="$(sum "$T/brokencfg/settings.json")"
+EXTRA_ENV="CLAUDE_CONFIG_DIR=$T/brokencfg" run "$C" "" client check
+expect "CLIENT check, settings of another shape: named" 0 "\"hooks\".\"Stop\" is not a list: left as it is"
+same "CLIENT check, settings of another shape: untouched" "$T/brokencfg/settings.json" "$bk"
+# the settings read again right before the write: what Claude Code changed while the person answered stays (LSK_SETUP_
+# SETTINGS_RACE, tests only, changes the file between the answer and the write); a file broken in between is left
+mkdir -p "$T/racecfg"; printf '%s\n' '{"model": "a"}' > "$T/racecfg/settings.json"
+printf '#!/bin/sh\nprintf %%s\\\\n %s > %s\n' "'{\"model\": \"b\", \"theme\": \"x\"}'" "$T/racecfg/settings.json" > "$T/race-b"
+printf '#!/bin/sh\necho {broken > %s\n' "$T/racecfg/settings.json" > "$T/race-broken"; chmod +x "$T/race-b" "$T/race-broken"
+EXTRA_ENV="CLAUDE_CONFIG_DIR=$T/racecfg LSK_SETUP_SETTINGS_RACE=$T/race-b" run "$C" "y
+" client install
+python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1]))
+assert d["model"] == "b" and d["theme"] == "x" and "lsk-client.sh brief" in d["hooks"]["SessionStart"][0]["hooks"][0]["command"], d' \
+  "$T/racecfg/settings.json" 2>/dev/null && pass "CLIENT install: a change made while the person answered is kept, the hook added to it" \
+  || bad "CLIENT install, settings changed meanwhile: $(cat "$T/racecfg/settings.json")"
+printf '%s\n' '{"model": "a"}' > "$T/racecfg/settings.json"
+EXTRA_ENV="CLAUDE_CONFIG_DIR=$T/racecfg LSK_SETUP_SETTINGS_RACE=$T/race-broken" run "$C" "y
+" client install
+expect "CLIENT install, settings broken while the person answered: named, the install goes on" 0 \
+  "warn +Claude Code settings: $T/racecfg/settings.json is not valid JSON .* \(changed since it was read\): left as it is; the SessionStart hook not added" "this CLIENT is ready"
+[[ "$(cat "$T/racecfg/settings.json")" == "{broken" && ! -e "$T/racecfg/settings.json.lsk-tmp" ]] && pass "CLIENT install: the file broken meanwhile left as it is" \
+  || bad "CLIENT install: the broken file: $(cat "$T/racecfg/settings.json")"
+# its mode kept (the temporary file is made with it, never the umask's), nothing left beside it
+printf '%s\n' '{}' > "$T/racecfg/settings.json"; chmod 640 "$T/racecfg/settings.json"
+EXTRA_ENV="CLAUDE_CONFIG_DIR=$T/racecfg" run "$C" "y
+" client install
+[[ "$(stat -c %a "$T/racecfg/settings.json")" == 640 && ! -e "$T/racecfg/settings.json.lsk-tmp" ]] && grep -q 'lsk-client.sh brief' "$T/racecfg/settings.json" \
+  && pass "CLIENT install: the settings file keeps its mode 640, no temporary file left" || bad "CLIENT install: mode $(stat -c %a "$T/racecfg/settings.json")"
+printf '%s\n' '{}' > "$T/racecfg/settings.json"; chmod 600 "$T/racecfg/settings.json"
+EXTRA_ENV="CLAUDE_CONFIG_DIR=$T/racecfg" run "$C" "y
+" client install
+[[ "$(stat -c %a "$T/racecfg/settings.json")" == 600 ]] && pass "CLIENT install: a settings file of mode 600 stays 600" || bad "CLIENT install: 600 became $(stat -c %a "$T/racecfg/settings.json")"
+# a settings file that is a link into a folder it cannot write (a read-only store): one warning, the install goes on
+mkdir -p "$T/rostore" "$T/rocfg"; printf '%s\n' '{}' > "$T/rostore/settings.json"; ln -sfn "$T/rostore/settings.json" "$T/rocfg/settings.json"
+chmod 555 "$T/rostore"; ro="$(sum "$T/rostore/settings.json")"
+EXTRA_ENV="CLAUDE_CONFIG_DIR=$T/rocfg" run "$C" "y
+" client install
+chmod 755 "$T/rostore"
+expect "CLIENT install, settings it cannot write: one warning, the install goes on" 0 \
+  "warn +Claude Code settings: $T/rocfg/settings.json could not be written \(.*\): the SessionStart hook not added" "this CLIENT is ready"
+same "CLIENT install, settings it cannot write: untouched" "$T/rostore/settings.json" "$ro"
+[[ ! -e "$T/rostore/settings.json.lsk-tmp" ]] && pass "CLIENT install, settings it cannot write: no temporary file" || bad "CLIENT install: a temporary file left"
 same "CLIENT check: lsk.local.conf unchanged" "$R/lsk.local.conf" "$cf"
 same "CLIENT check: known_hosts unchanged" "$C/.ssh/known_hosts" "$kh"
 [[ "$(git -C "$R" rev-list --count HEAD)" == "$n" ]] && pass "CLIENT check: no commit" || bad "CLIENT check: committed"
@@ -554,8 +710,13 @@ expect "CLIENT, unknown SERVER, host key not confirmed: nothing pinned" 1 "host 
 [[ ! -e "$C2/.ssh/known_hosts" ]] && pass "CLIENT: nothing pinned without a y" || bad "CLIENT: pinned without a y"
 run "$C2" "y
 $C2/.claude/skills
+y
+y
 " client install
 expect "CLIENT, unknown SERVER, host key confirmed: pinned and recorded" 0 "pinned as srv-lsk" "keys/servers/srv.pub written" "this CLIENT is ready"
+python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d == {"hooks": {e: [{"hooks": [{"type": "command", "command": c, "timeout": 10}]}]
+  for e, c in (("SessionStart", "lsk-client.sh brief 2>/dev/null; exit 0"), ("Stop", "lsk-client.sh brief --stop 2>/dev/null; exit 0"))}}, d' \
+  "$C2/.claude/settings.json" 2>/dev/null && pass "CLIENT: with no settings file, y and y make one with both hooks" || bad "CLIENT: new settings: $(cat "$C2/.claude/settings.json" 2>&1)"
 has "CLIENT: keys/servers/srv.pub carries the account" "acct@srv$" "$R/keys/servers/srv.pub"
 
 # --no-git prints the line to paste on the SERVER, and commits nothing
@@ -628,14 +789,25 @@ cp "$T/conf.keep" "$R/lsk.local.conf"; cp "$T/pc2.pub.keep" "$R/keys/peers/pc2.p
 rm -f "$R/keys/servers/srvnew.pub"; mv "$T/srv.pub.keep2" "$R/keys/servers/srv.pub"
 
 # 13. clean: plan, then 'yes'; the key pair stays unless asked
+python3 -I - "$C2/.claude/settings.json" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["theme"] = "dark"
+d["hooks"]["Stop"][0]["hooks"].insert(0, {"type": "command", "command": "echo mine"})
+json.dump(d, open(sys.argv[1], "w"), indent=2)
+EOF
 run "$C2" "" client clean
-expect "CLIENT clean: lists the plan" 0 "remove the link" "remove the pinned host key srv-lsk" "server/install.sh remove-peer pc2" "nothing changed"
+expect "CLIENT clean: lists the plan" 0 "remove the link" "remove the pinned host key srv-lsk" "server/install.sh remove-peer pc2" "nothing changed" \
+  "remove the hooks lsk-client.sh brief and brief --stop from $C2/.claude/settings.json"
 run "$C2" "yes
 " client clean --apply
 expect "CLIENT clean --apply" 0 "done +remove the link"
 [[ ! -e "$C2/.local/bin/lsk-client.sh" && ! -e "$C2/.claude/skills/lsk-android-remote" ]] && pass "CLIENT clean: links gone" || bad "CLIENT clean: links left"
 if grep -q "srv-lsk" "$C2/.ssh/known_hosts" 2>/dev/null; then bad "CLIENT clean: pin left"; else pass "CLIENT clean: pin gone"; fi
 [[ -e "$C2/.ssh/lsk_srv" ]] && pass "CLIENT clean: key pair kept without --remove-key" || bad "CLIENT clean: key removed"
+python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1]))
+assert d == {"theme": "dark", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}, d' "$C2/.claude/settings.json" 2>/dev/null \
+  && pass "CLIENT clean: the two hooks gone from Claude Code's settings, the rest kept" || bad "CLIENT clean: settings: $(cat "$C2/.claude/settings.json")"
 [[ -e "$R/client/lsk-client.sh" && -e "$R/client/skills/lsk-android-remote/SKILL.md" ]] && pass "CLIENT clean: the clone's files are untouched" || bad "CLIENT clean: removed repo files"
 
 
@@ -699,11 +871,19 @@ run "$H" "n
 " server install --no-start
 expect "lna SERVER install, the move declined: it stops" 1 "home: $H/lna not moved, and Lanstoke uses only $H/lsk: nothing else done"
 line "lna SERVER install, declined: the key line not touched" "$OLDLINE" "$AK"
+# the server from before the rename still runs (lna-server.py, its pid in the old home): stopped before the move
+mkdir -p "$T/oldsrv"; printf 'import time\ntime.sleep(300)\n' > "$T/oldsrv/lna-server.py"
+python3 -I "$T/oldsrv/lna-server.py" & OLDSRV=$!; echo "$OLDSRV" > "$H/lna/server.pid"; sleep 0.3
 run "$H" "y
 y
 y
 " server install --no-start
 has "lna SERVER install, nothing runs: the home moved" "home: $H/lna moved to $H/lsk" "$T/out"
+sleep 0.3; st="$(ps -o stat= -p "$OLDSRV" 2>/dev/null | tr -d ' ')"
+[[ -z "$st" || "$st" == Z* ]] && [[ ! -e "$H/lsk/server.pid" ]] \
+  && pass "lna SERVER install: the old server (lna-server.py) stopped before the move, its pid file gone" \
+  || bad "lna SERVER install: the old server still runs ($st) or its pid file moved"
+kill "$OLDSRV" 2>/dev/null; wait "$OLDSRV" 2>/dev/null
 has "lna SERVER: this run's log follows the home" "this SERVER is ready|CLIENT oldpc" "$H/lsk/logs/install.log"
 [[ ! -e "$H/lna" && "$(cat "$H/lsk/server.token")" == token-before && "$(cat "$H/lsk/ws/oldpc/_out/result.txt")" == kept ]] \
   && pass "lna SERVER: the home's token and workspaces kept" || bad "lna SERVER: home content"

@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright 2026 Rafał Stańczuk and the Lanstoke contributors -->
+<!-- Lanstoke's live status page (M-19 on the SERVER, M-18 on a CLIENT), served by lib/lsk-view.py on 127.0.0.1
+     only. One file: its style and script inline (the server's Content-Security-Policy names their hashes), nothing
+     from the network. Every value comes from the server's event stream and is set as text, never as markup. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Lanstoke live view</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #ffffff; --text: #1d1d1f; --muted: #6b6b70; --line: #e4e4e0;
+    --blue: #2563eb; --green: #15803d; --red: #c2410c; --amber: #b45309; --grey: #71717a;
+    --bar: #e9e9e5; --fill: #3b6fd8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141416; --panel: #1c1c1f; --text: #ececef; --muted: #9a9aa2; --line: #2c2c31;
+      --blue: #6ea0ff; --green: #4ade80; --red: #fb923c; --amber: #fbbf24; --grey: #a1a1aa;
+      --bar: #2a2a2f; --fill: #6ea0ff; }
+  }
+  body.dark { --bg: #141416; --panel: #1c1c1f; --text: #ececef; --muted: #9a9aa2; --line: #2c2c31;
+    --blue: #6ea0ff; --green: #4ade80; --red: #fb923c; --amber: #fbbf24; --grey: #a1a1aa;
+    --bar: #2a2a2f; --fill: #6ea0ff; }
+  body.light { --bg: #f7f7f5; --panel: #ffffff; --text: #1d1d1f; --muted: #6b6b70; --line: #e4e4e0;
+    --blue: #2563eb; --green: #15803d; --red: #c2410c; --amber: #b45309; --grey: #71717a;
+    --bar: #e9e9e5; --fill: #3b6fd8; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Ubuntu, sans-serif; }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 14px 20px 18px; }
+  header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 24px; margin: 0; font-weight: 650; }
+  h1 .word { color: var(--blue); }
+  h1.tone-free .word { color: var(--green); }
+  h1.tone-alert .word, h1.tone-down .word { color: var(--amber); }
+  h1 .yours { font-size: 17px; font-weight: 500; color: var(--muted); }
+  .sub { color: var(--muted); font-size: 13px; }
+  .lost { display: none; margin: 10px 0 0; border-left: 4px solid var(--red); background: var(--panel);
+    padding: 8px 12px; border-radius: 6px; }
+  .lost.on { display: block; }
+  .alerts { margin: 10px 0 0; display: grid; gap: 6px; }
+  .alerts:empty { display: none; }
+  .alert { border-left: 4px solid var(--amber); background: var(--panel); padding: 7px 12px; border-radius: 6px; }
+  .alert b { color: var(--amber); }
+  .grid { display: grid; grid-template-columns: 320px 1fr; gap: 16px; margin-top: 12px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; min-width: 0; }
+  .panel h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px;
+    font-weight: 600; }
+  .meter { margin: 6px 0 12px; }
+  .meter .top { display: flex; justify-content: space-between; font-size: 14px; gap: 8px; }
+  .meter .top span:last-child { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .track { height: 10px; background: var(--bar); border-radius: 5px; overflow: hidden; margin-top: 5px; }
+  .track > i { display: block; height: 100%; background: var(--fill); border-radius: 5px; }
+  .track.warn > i { background: var(--amber); }
+  .spark { margin-top: 3px; }
+  .spark svg { display: block; width: 100%; height: 26px; }
+  .spark polyline { fill: none; stroke: var(--fill); stroke-width: 1.6; }
+  .spark.amber polyline { stroke: var(--amber); }
+  .cap, .mnote { font-size: 11px; color: var(--muted); }
+  .slots { display: flex; gap: 10px; margin-top: 4px; }
+  .slot { flex: 1; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 14px; }
+  .slot b { display: block; font-size: 19px; font-variant-numeric: tabular-nums; }
+  .local { font-size: 13px; color: var(--muted); margin-top: 8px; }
+  .client { margin-bottom: 12px; }
+  .client:last-child { margin-bottom: 0; }
+  .client h3 { margin: 0 0 4px; font-size: 15px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+  .client h3 small { color: var(--muted); font-weight: 400; font-size: 13px; }
+  .row { display: grid; grid-template-columns: 96px 150px minmax(0, 1fr) 210px 16px; gap: 12px; align-items: center;
+    padding: 7px 6px; border-top: 1px solid var(--line); cursor: pointer; }
+  .row:hover, .row:focus { background: color-mix(in srgb, var(--bar) 55%, transparent); outline: none; }
+  .row:focus-visible, button:focus-visible, .err:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+  .kind { font-weight: 600; }
+  .status { font-weight: 600; font-size: 14px; display: inline-flex; gap: 6px; align-items: center; }
+  .status::before { content: ""; flex: none; width: 9px; height: 9px; border-radius: 50%; background: currentColor; }
+  .s-run { color: var(--blue); } .s-wait { color: var(--grey); } .s-done { color: var(--green); }
+  .s-fail { color: var(--red); } .s-stop { color: var(--amber); }
+  .what { min-width: 0; }
+  .what .line { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+  .what .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .what .owner { flex: none; font-size: 12px; color: var(--muted); }
+  .what .track { height: 6px; margin-top: 3px; }
+  .time { font-size: 14px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
+  .chev { color: var(--muted); }
+  .row[aria-expanded="true"] .chev { transform: rotate(90deg); }
+  .details { display: none; margin: 0 6px 8px; padding: 8px 12px; background: var(--bg); border-radius: 8px;
+    font: 12.5px/1.5 ui-monospace, "SFMono-Regular", Menlo, monospace; white-space: pre-wrap; color: var(--muted);
+    overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
+  .details.open { display: block; }
+  .acts { font-family: system-ui, sans-serif; margin-top: 6px; display: flex; gap: 8px; }
+  button { font: 13px system-ui, sans-serif; border: 1px solid var(--line); background: var(--panel);
+    color: var(--text); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  .empty { color: var(--muted); margin: 4px 0; }
+  .lower { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 14px; }
+  .err { display: grid; grid-template-columns: 46px 72px minmax(0, 1fr); gap: 10px; font-size: 14px; padding: 5px 0;
+    border-top: 1px solid var(--line); cursor: pointer; }
+  .err .x { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .err .t { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .err .k { font-weight: 600; } .err .k.fail { color: var(--red); } .err .k.ref { color: var(--amber); }
+  .more { margin-top: 6px; }
+  .day { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 10px; font-size: 14px; padding: 5px 0;
+    border-top: 1px solid var(--line); }
+  .day b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .day .n { color: var(--muted); }
+  .hist { display: flex; gap: 2px; align-items: flex-end; height: 26px; margin-top: 3px; }
+  .hist i { flex: 1; display: flex; flex-direction: column-reverse; min-height: 1px; background: var(--bar); border-radius: 1px; }
+  .hist i u { display: block; background: var(--green); }
+  .hist i s { display: block; background: var(--red); }
+  .hcap { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+  .res { display: grid; grid-template-columns: 70px minmax(0, 1fr) auto; gap: 10px; align-items: center; font-size: 14px;
+    padding: 5px 0; border-top: 1px solid var(--line); }
+  .res .x { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  footer { margin-top: 14px; font-size: 12px; color: var(--muted); display: flex; gap: 12px; align-items: center;
+    flex-wrap: wrap; }
+  @media (max-width: 900px) { .grid, .lower { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1 id="headline" aria-live="polite"><span class="word">Connecting</span></h1>
+    <span class="sub" id="sub"></span>
+  </header>
+  <div class="lost" id="lost" role="status"></div>
+  <div class="alerts" id="alerts"></div>
+
+  <div class="grid">
+    <section class="panel" aria-labelledby="hostTitle">
+      <h2 id="hostTitle">The SERVER</h2>
+      <div id="meters"></div>
+      <div class="slots" id="slots"></div>
+      <div class="local" id="local"></div>
+    </section>
+    <section class="panel" aria-labelledby="groupsTitle">
+      <h2 id="groupsTitle">Work</h2>
+      <div id="groups"></div>
+    </section>
+  </div>
+
+  <div class="lower">
+    <section class="panel" aria-labelledby="errorsTitle">
+      <h2 id="errorsTitle">Errors</h2>
+      <div id="errors"></div>
+    </section>
+    <section class="panel" aria-labelledby="lowerTitle">
+      <h2 id="lowerTitle"></h2>
+      <div id="lower"></div>
+    </section>
+  </div>
+
+  <footer><span id="foot"></span><button type="button" id="theme">Theme: auto</button></footer>
+</div>
+<script>
+"use strict";
+const TOKEN = new URLSearchParams(location.search).get("t") || "";
+const $ = (id) => document.getElementById(id);
+const open = new Set();          // the rows and errors whose details are open, by key
+let showAllErrors = false, lastAt = 0, lastNext = 10, mode = "";
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = String(text);
+  return e;
+}
+function setText(e, text) { const t = String(text == null ? "" : text); if (e.textContent !== t) e.textContent = t; }
+
+// children of box, one per item, in the items' order, by key: made once, then updated in place (focus and an open
+// row stay where they are)
+function keyed(box, items, make, update) {
+  const old = new Map();
+  for (const c of Array.from(box.children)) if (c.dataset.key != null) old.set(c.dataset.key, c);
+  let at = 0;
+  const seen = new Set();
+  for (const it of items) {
+    // an item without a key of its own (slots, meters) is keyed by its label, else its place; a key met twice gets
+    // its place too: never two nodes under one key, which kept old ones on the page at each update
+    let k = String(it.key ?? it.label ?? `#${at}`);
+    if (seen.has(k)) k += `#${at}`;
+    seen.add(k);
+    let node = old.get(k);
+    if (node) old.delete(k); else { node = make(it); node.dataset.key = k; }
+    update(node, it);
+    const here = box.children[at];
+    if (here !== node) box.insertBefore(node, here || null);
+    at++;
+  }
+  for (const n of old.values()) n.remove();
+  for (const c of Array.from(box.children)) if (c.dataset.key == null) c.remove();
+}
+
+function toggler(head, body, key) {
+  const flip = () => {
+    const on = body.classList.toggle("open");
+    head.setAttribute("aria-expanded", String(on));
+    if (on) open.add(key); else open.delete(key);
+  };
+  head.addEventListener("click", (e) => { if (!e.target.closest("button")) flip(); });
+  head.addEventListener("keydown", (e) => {
+    if (e.target === head && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); flip(); }
+  });
+}
+
+function makeRow(r) {
+  const item = el("div", "item");
+  const row = el("div", "row");
+  row.tabIndex = 0; row.setAttribute("role", "button"); row.setAttribute("aria-expanded", "false");
+  const what = el("span", "what");
+  const line = el("div", "line");
+  line.append(el("span", "name"), el("span", "owner"));
+  what.append(line, el("div", "track"));
+  row.append(el("span", "kind"), el("span", "status"), what, el("span", "time"), el("span", "chev", "›"));
+  const det = el("div", "details");
+  const text = el("div", "dtext");
+  const acts = el("div", "acts");
+  const tail = el("div", "dlog");
+  det.append(text, acts, tail);
+  item.append(row, det);
+  toggler(row, det, r.key);
+  return item;
+}
+function updateRow(item, r) {
+  const row = item.firstChild, det = item.lastChild;
+  const [kind, status, what, time] = row.children;
+  setText(kind, r.kind);
+  status.className = "status s-" + (r.st || "wait");
+  setText(status, r.word);
+  const [name, owner] = what.children[0].children;
+  setText(name, r.name);
+  name.title = r.name || "";
+  setText(owner, r.owner ? "owner " + r.owner : "");
+  const track = what.children[1];
+  if (r.p != null) {
+    track.style.display = "";
+    if (!track.firstChild) track.append(el("i"));
+    track.firstChild.style.width = Math.round(Math.max(0, Math.min(1, r.p)) * 100) + "%";
+  } else track.style.display = "none";
+  setText(time, r.time);
+  row.setAttribute("aria-label", [r.kind, r.word, r.name, r.time, r.owner ? "owner " + r.owner : ""].filter(Boolean).join(", "));
+  const on = open.has(r.key);
+  det.classList.toggle("open", on);
+  row.setAttribute("aria-expanded", String(on));
+  setText(det.children[0], r.detail);
+  const acts = det.children[1];
+  if (r.log && !acts.firstChild) {
+    const b = el("button", "", "Last 50 log lines");
+    b.type = "button";
+    b.addEventListener("click", () => logTail(r.log, det.children[2], b));
+    acts.append(b);
+  }
+}
+function logTail(id, box, button) {
+  button.disabled = true;
+  setText(box, "\nasking ...");
+  fetch("log?t=" + encodeURIComponent(TOKEN) + "&id=" + encodeURIComponent(id), { cache: "no-store" })
+    .then((r) => r.text()).then((t) => setText(box, "\n" + t))
+    .catch(() => setText(box, "\n(no answer)")).finally(() => { button.disabled = false; });
+}
+
+function renderGroups(d) {
+  const box = $("groups");
+  setText($("groupsTitle"), d.groups_title || "Work");
+  const groups = d.groups || [];
+  if (!groups.length) {
+    box.replaceChildren(el("p", "empty", d.empty || "Nothing runs."));
+    return;
+  }
+  if (box.firstChild && box.firstChild.classList && box.firstChild.classList.contains("empty")) box.replaceChildren();
+  keyed(box, groups, (g) => {
+    const c = el("div", "client");
+    const h = el("h3"); h.append(el("span"), el("small"));
+    c.append(h, el("div", "rows"));
+    return c;
+  }, (c, g) => {
+    const h = c.firstChild;
+    h.style.display = g.name || g.sub ? "" : "none";
+    setText(h.children[0], g.name); setText(h.children[1], g.sub);
+    keyed(c.lastChild, g.rows || [], makeRow, updateRow);
+  });
+}
+
+function spark(m) {
+  const s = el("div", "spark" + (m.spark.amber ? " amber" : ""));
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 300 28"); svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+  svg.append(document.createElementNS(ns, "polyline"));
+  s.append(svg, el("div", "cap"));
+  return s;
+}
+function renderMeters(d) {
+  const h = d.host || {};
+  setText($("hostTitle"), h.title || "The SERVER");
+  keyed($("meters"), h.meters || [], (m) => {
+    const n = el("div", "meter");
+    const top = el("div", "top"); top.append(el("span"), el("span"));
+    n.append(top, el("div", "track"));
+    n.lastChild.append(el("i"));
+    if (m.spark) n.append(spark(m));
+    n.append(el("div", "mnote"));
+    return n;
+  }, (n, m) => {
+    setText(n.firstChild.children[0], m.label); setText(n.firstChild.children[1], m.value);
+    const track = n.children[1];
+    track.classList.toggle("warn", !!m.warn);
+    track.firstChild.style.width = Math.round(Math.max(0, Math.min(1, m.frac || 0)) * 100) + "%";
+    track.setAttribute("role", "img"); track.setAttribute("aria-label", m.label + ": " + m.value);
+    const sp = n.querySelector(".spark");
+    if (sp && m.spark) {
+      const pts = m.spark.pts || [], span = m.spark.span || 1800, max = m.spark.max || 1;
+      sp.querySelector("polyline").setAttribute("points", pts.length < 2 ? "" : pts.map(([t, v]) =>
+        ((span + t) / span * 300).toFixed(1) + "," + (26 - Math.min(1, v / max) * 24).toFixed(1)).join(" "));
+      setText(sp.querySelector(".cap"), m.spark.cap);
+    }
+    setText(n.lastChild, m.note || "");
+  });
+  keyed($("slots"), h.slots || [], (s) => { const n = el("div", "slot"); n.append(el("span"), el("b")); return n; },
+    (n, s) => { setText(n.firstChild, s.label); setText(n.lastChild, s.value); });
+  setText($("local"), h.note || "");
+}
+
+function renderErrors(d) {
+  setText($("errorsTitle"), d.errors_title || "Errors");
+  const all = d.errors || [], box = $("errors");
+  if (!all.length) { box.replaceChildren(el("p", "empty", d.errors_empty || "None.")); return; }
+  if (box.firstChild && box.firstChild.classList && box.firstChild.classList.contains("empty")) box.replaceChildren();
+  const shown = showAllErrors ? all : all.slice(0, 5);
+  const items = shown.map((e) => ({ ...e }));
+  if (all.length > 5) items.push({ key: "__more", more: true, n: all.length });
+  keyed(box, items, (e) => {
+    if (e.more) {
+      const b = el("button", "more"); b.type = "button";
+      b.addEventListener("click", () => { showAllErrors = !showAllErrors; if (window.lastData) render(window.lastData); });
+      return b;
+    }
+    const n = el("div");
+    const head = el("div", "err"); head.tabIndex = 0; head.setAttribute("role", "button"); head.setAttribute("aria-expanded", "false");
+    head.append(el("span", "t"), el("span", "k"), el("span", "x"));
+    const det = el("div", "details");
+    n.append(head, det);
+    toggler(head, det, "err:" + e.key);
+    return n;
+  }, (n, e) => {
+    if (e.more) { setText(n, showAllErrors ? "Show the newest 5" : "Show all " + e.n); return; }
+    const [t, k, x] = n.firstChild.children;
+    setText(t, e.t); t.title = e.day || "";
+    k.className = "k " + (e.cls || "fail"); setText(k, e.k); setText(x, e.text); x.title = e.text;
+    const on = open.has("err:" + e.key);
+    n.lastChild.classList.toggle("open", on); n.firstChild.setAttribute("aria-expanded", String(on));
+    setText(n.lastChild, e.full);
+  });
+}
+
+function renderLower(d) {
+  setText($("lowerTitle"), d.lower_title || "");
+  const box = $("lower");
+  if (d.mode === "server") {
+    const days = d.day || [];
+    if (!days.length) { box.replaceChildren(el("p", "empty", d.day_empty || "")); return; }
+    if (box.firstChild && box.firstChild.classList && box.firstChild.classList.contains("empty")) box.replaceChildren();
+    keyed(box, days, () => {
+      const n = el("div", "day");
+      const right = el("span");
+      right.append(el("span", "l"), el("span", "n"), el("div", "hist"), el("div", "hcap"));
+      right.lastChild.append(el("span"), el("span", "", "now"));
+      n.append(el("b"), right);
+      return n;
+    }, (n, c) => {
+      setText(n.firstChild, c.name); n.firstChild.title = c.name;
+      const [l, note, hist, hcap] = n.lastChild.children;
+      setText(l, c.line + " "); setText(note, "· " + c.note);
+      hist.setAttribute("role", "img");
+      hist.setAttribute("aria-label", c.name + ", jobs per hour in the last 24 hours: " + c.line);
+      const max = Math.max(1, ...c.hours.map(([a, b]) => a + b));
+      while (hist.children.length < c.hours.length) { const i = el("i"); i.append(el("u"), el("s")); hist.append(i); }
+      c.hours.forEach(([a, b], idx) => {
+        const i = hist.children[idx];
+        i.style.height = (1 + (a + b) / max * 25) + "px";
+        i.title = c.labels[idx];
+        i.firstChild.style.height = (a + b ? a / (a + b) * 100 : 0) + "%";
+        i.lastChild.style.height = (a + b ? b / (a + b) * 100 : 0) + "%";
+      });
+      setText(hcap.firstChild, "from " + c.from);
+    });
+  } else {
+    const rs = d.results || [];
+    if (!rs.length) { box.replaceChildren(el("p", "empty", d.results_empty || "")); return; }
+    if (box.firstChild && box.firstChild.classList && box.firstChild.classList.contains("empty")) box.replaceChildren();
+    keyed(box, rs, () => {
+      const n = el("div", "res");
+      const b = el("button", "", "Copy path"); b.type = "button";
+      b.addEventListener("click", () => {
+        const p = n.dataset.path || "";
+        (navigator.clipboard ? navigator.clipboard.writeText(p) : Promise.reject()).then(
+          () => setText(b, "Copied"), () => setText(b, "Select the text")).finally(() => setTimeout(() => setText(b, "Copy path"), 2000));
+      });
+      n.append(el("span", "status"), el("span", "x"), b);
+      return n;
+    }, (n, r) => {
+      n.firstChild.className = "status s-" + r.st; setText(n.firstChild, r.word);
+      setText(n.children[1], r.text); n.children[1].title = r.path; n.dataset.path = r.path;
+    });
+  }
+}
+
+function render(d) {
+  window.lastData = d;
+  mode = d.mode || mode;
+  document.title = (d.mode === "server" ? "Lanstoke SERVER: " : "Lanstoke: ") + [d.head && d.head.lead, d.head && d.head.word].filter(Boolean).join(" ");
+  const h = $("headline"), head = d.head || {};
+  h.className = "tone-" + (head.tone || "busy");
+  h.replaceChildren();
+  if (head.lead) h.append(document.createTextNode(head.lead + " "));
+  h.append(el("span", "word", head.word || ""));
+  if (head.yours) h.append(document.createTextNode(" "), el("span", "yours", "(" + head.yours + ")"));
+  setText($("sub"), d.sub || "");
+  keyed($("alerts"), (d.alerts || []).map((a, i) => ({ key: a.b + i, ...a })), () => {
+    const n = el("div", "alert"); n.append(el("b"), document.createTextNode("")); return n;
+  }, (n, a) => { setText(n.firstChild, a.b); n.lastChild.textContent = " " + a.t; });
+  renderMeters(d); renderGroups(d); renderErrors(d); renderLower(d);
+  setText($("foot"), d.foot || "");
+}
+
+function lostCheck() {
+  const late = lastAt && Date.now() / 1000 - lastAt > 3 * lastNext + 10;
+  const box = $("lost");
+  box.classList.toggle("on", !!late || !lastAt && Date.now() - started > 15000);
+  const idle = window.lastData && window.lastData.idle ? window.lastData.idle : 30;
+  setText(box, "Not connected: the live view does not answer. It ends " + idle + " min after the last page closes; run " +
+    (mode === "client" ? "lsk-client.sh view" : mode === "server" ? "server/lsk-server.sh view" : "its view command") +
+    " again for a new address.");
+}
+const started = Date.now();
+const es = new EventSource("events?t=" + encodeURIComponent(TOKEN));
+es.onmessage = (ev) => {
+  let d; try { d = JSON.parse(ev.data); } catch (e) { return; }
+  lastAt = Date.now() / 1000; lastNext = d.next || 10;
+  render(d); lostCheck();
+};
+setInterval(lostCheck, 5000);
+
+const themes = ["auto", "light", "dark"];
+let theme = "auto";
+try { theme = localStorage.getItem("lsk-theme") || "auto"; } catch (e) { theme = "auto"; }
+function applyTheme() {
+  document.body.classList.remove("light", "dark");
+  if (theme !== "auto") document.body.classList.add(theme);
+  setText($("theme"), "Theme: " + theme);
+}
+$("theme").addEventListener("click", () => {
+  theme = themes[(themes.indexOf(theme) + 1) % themes.length];
+  try { localStorage.setItem("lsk-theme", theme); } catch (e) { /* none kept */ }
+  applyTheme();
+});
+applyTheme();
+</script>
+</body>
+</html>

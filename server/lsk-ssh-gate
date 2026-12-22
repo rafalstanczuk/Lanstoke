@@ -12,25 +12,43 @@ Two kinds of request arrive in $SSH_ORIGINAL_COMMAND:
     a push of a project that ends well is dated in ~/lsk/pushed/<peer>/<project>
     (rsync keeps the CLIENT's folder times, so the folder's own date says nothing)
   * job words (gradle, test, avd, device, ...): forwarded to the local
-    lsk-server (127.0.0.1), which runs lsk-job and logs everything. A leading word "stream" asks
+    lsk-server (127.0.0.1, or the UNIX socket LSK_SOCKET of a test setup), which runs lsk-job and logs everything. A leading word "stream" asks
     for a resumable answer (lsk-server.py: "STREAM <id>" first, "END <id> exit=<n>" last; after a
     dropped connection the CLIENT sends "events <id> from=<bytes>").
+    A first word v=<n> is the CLIENT's protocol number (ROADMAP Step 2d, PROTOCOL in this repository): taken off
+    here, passed on as the header X-LSK-Protocol, and refused (REFUSE, exit 2, before anything runs) when it is
+    below the lowest this SERVER serves, but for ping, help, update and events: a pair that does not fit can always
+    be repaired. A CLIENT that sends no number is Lanstoke from before the handshake, never refused. A CLIENT sends
+    the word only to a SERVER whose ping or help announced it takes it; a SERVER from before refuses it as a job it
+    does not know ("REFUSE malformed request. jobs: ..."), so nothing runs, and the CLIENT sends again without it.
 Nothing is ever given to a shell. If lsk-server is stopped, both are answered with a DOWN line
-(exit 3): not a rule like REFUSE, the SERVER's user can start it again.
+(exit 3): not a rule like REFUSE, the SERVER's user can start it again. If its process still runs but it
+does not answer (its heartbeat, ~/lsk/server.beat, names that process and has stopped), with a HUNG line
+(exit 3 as well): its user restarts it. While the gate waits for an answer, a heartbeat older than
+LSK_GATE_HUNG_S seconds from a process that still runs ends the wait the same way. A resumable answer's stdout is
+a byte-exact copy of its event file (the CLIENT resumes from the count of the bytes it got): an events or follow
+request's DOWN or HUNG line, and a framed one's once its answer has begun, go to stderr instead (exit 3 all the
+same). A follow request's gate ends as soon as the CLIENT's side is gone (hangup), however quiet its answer.
 """
+import errno
 import http.client
 import json
 import os
 import re
 import select
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WORD = re.compile(r"^[A-Za-z0-9._:=,/@+*#$%-]{1,256}$")
 PROJECT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")      # lsk-job's project names
+VERSION_WORD = re.compile(r"^v=([0-9]{1,6})$")       # the CLIENT's protocol number, as its first word (ROADMAP Step 2d)
+NEVER_REFUSED = ("ping", "help", "update", "events")  # whatever number the CLIENT says: a pair can always be repaired
 PIECE = 4096       # written after each select(): a pipe or socket that is writable takes this much without blocking
 
 
@@ -61,33 +79,207 @@ def port():
     return int(conf("LSK_PORT", "8765"))
 
 
-def server_up():
+class UnixConnection(http.client.HTTPConnection):
+    """HTTP to lsk-server on its UNIX socket, and only if a process of this account serves it."""
+
+    def __init__(self, path, timeout):
+        super().__init__("localhost", timeout=timeout)
+        self.socket_path = path
+
+    def connect(self):                        # HTTPConnection's own sets a TCP option a UNIX socket refuses
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.settimeout(self.timeout)
+            s.connect(self.socket_path)
+            uid = struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))[1]
+            if uid != os.getuid():
+                raise ConnectionRefusedError(f"{self.socket_path} is served by uid {uid}, not this account")
+        except BaseException:
+            s.close()
+            raise
+        self.sock = s
+
+
+def connection(timeout):
+    """lsk-server: on the UNIX socket LSK_SOCKET names (environment only, a test setup; never TCP then),
+    else on 127.0.0.1:LSK_PORT."""
+    path = os.environ.get("LSK_SOCKET", "")
+    if path:
+        return UnixConnection(path, timeout)
+    return http.client.HTTPConnection("127.0.0.1", port(), timeout=timeout)
+
+
+def why_not(e, timeout_s):
+    """Why a request got no answer, from its exception, with the exact errno (it goes into errors.log)."""
+    code = f" ({errno.errorcode.get(e.errno, e.errno)})" if isinstance(e, OSError) and e.errno else ""
+    if isinstance(e, ConnectionRefusedError):
+        return f"connection refused{code}"
+    if isinstance(e, FileNotFoundError) and os.environ.get("LSK_SOCKET"):
+        return f"its socket {os.environ['LSK_SOCKET']} is missing{code}"
+    if isinstance(e, (socket.timeout, TimeoutError)):
+        return f"no answer in {timeout_s:g} s{code}"
+    if isinstance(e, OSError):
+        return f"{e.strerror or type(e).__name__}{code}"
+    return f"a broken answer ({type(e).__name__}: {str(e)[:120]})"
+
+
+PING_S, PING_BYTES = 5, 4096     # a ping, all of it: within this many seconds, its body read up to this many bytes
+
+
+def server_down():
+    """Why lsk-server does not answer a ping, or '' when it does. The whole answer is read before the connection
+    closes (dropped after the status line, lsk-server's write of the body meets a closed connection: a broken pipe on
+    a UNIX socket), within PING_S in all and PING_BYTES of body: a server that stalls or dribbles never holds the gate
+    (a timer shuts the connection down at PING_S)."""
+    deadline, cut, timer, c = time.monotonic() + PING_S, threading.Event(), None, None
     try:
-        c = http.client.HTTPConnection("127.0.0.1", port(), timeout=5)
+        c = connection(PING_S)              # inside: a bad LSK_PORT is a reason, never a crash of the gate
+        c.connect()
+        sock = c.sock
+
+        def shut():
+            cut.set()
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), shut)
+        timer.daemon = True
+        timer.start()
         c.request("GET", "/ping")
-        return c.getresponse().status == 200
-    except OSError:
+        r = c.getresponse()
+        try:
+            r.read(PING_BYTES)
+        except (OSError, http.client.HTTPException):
+            pass                              # the status line came: it answers; the rest is only drained
+        return "" if r.status == 200 else f"its ping answered HTTP {r.status}"
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        return f"no answer in {PING_S:g} s" if cut.is_set() else why_not(e, PING_S)
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if c is not None:
+            c.close()
+
+
+def server_pid_alive(pid):
+    """Whether pid is an lsk-server process now: one of its words is lsk-server.py (a pid taken again by another
+    program is not)."""
+    try:
+        words = Path(f"/proc/{int(pid)}/cmdline").read_bytes().split(b"\0")
+        return any(os.path.basename(w) == b"lsk-server.py" for w in words)
+    except (OSError, ValueError):
         return False
 
 
-def down():
-    """The DOWN line: lsk-server does not answer. server.pid tells how it ended: lsk-server.sh stop
-    removes it; a kill, a crash or the end of the session that started it leaves it."""
+def down(why="no answer"):
+    """The DOWN line: lsk-server does not answer. Its process may live (its heartbeat names it, or server.pid an
+    lsk-server process): then it runs but did not answer, and why (the errno is in it, and in errors.log); never
+    'not running' then. Else server.pid tells how it ended: lsk-server.sh stop removes it; a kill, a crash or the end
+    of the session that started it leaves it."""
+    d = beat_read()
+    live = d["pid"] if d and beat_state(d) else None
     pidf = LSK_HOME / "server.pid"
     try:
         pid = int(pidf.read_text().strip())
     except (OSError, ValueError):
+        pid = None
+    if live is None and pid is not None and server_pid_alive(pid):
+        live = pid
+    if live is not None:
+        return (f"DOWN lsk-server is running but did not answer: {why} (its process {live}). Jobs already running go "
+                "on. Why: ~/lsk/logs/errors.log on the SERVER; if it stays so, ask the SERVER's user to restart it "
+                "(SERVER: server/lsk-server.sh restart)")
+    if pid is None:
         how = "it was stopped (lsk-server.sh stop) or never started"
     else:
-        try:
-            os.kill(pid, 0)
-            how = f"its process {pid} is alive but does not answer"
-        except ProcessLookupError:
-            how = "it ended without lsk-server.sh stop (killed or crashed; its log: ~/lsk/logs/server.out)"
-        except OSError:
-            how = f"its process {pid} is alive but does not answer"
+        how = "it ended without lsk-server.sh stop (killed or crashed; its log: ~/lsk/logs/server.out)"
     return (f"DOWN lsk-server is not running on this host: {how}. "
             "Ask the SERVER's user to start it (SERVER: server/lsk-server.sh start)")
+
+
+def beat_read():
+    """lsk-server's heartbeat: {pid, boot_id, ticks, mono, ...} (lsk-server.py writes it from its accept loop), or None
+    (none, broken, or an lsk-server from before heartbeats: then DOWN alone speaks)."""
+    try:
+        d = json.loads((LSK_HOME / "server.beat").read_text())
+        if isinstance(d.get("pid"), int) and isinstance(d.get("ticks"), int) and isinstance(d.get("mono"), (int, float)):
+            return d
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def beat_state(d):
+    """The state letter of the process the heartbeat names (R, S, T for stopped, ...), or '' when that process is not
+    running: another boot's, a pid now another process's (its start time differs), a zombie or gone."""
+    try:
+        if d.get("boot_id") != Path("/proc/sys/kernel/random/boot_id").read_text().strip():
+            return ""
+        raw = Path(f"/proc/{d['pid']}/stat").read_bytes()
+        x = raw[raw.rindex(b")") + 2:].split()
+        return x[0].decode() if int(x[19]) == d["ticks"] and x[0] not in (b"Z", b"X") else ""
+    except (OSError, ValueError, IndexError):
+        return ""
+
+
+def hung_limit(d):
+    """Seconds a heartbeat may be old before lsk-server counts as hung: LSK_GATE_HUNG_S (60), and at least three of
+    the heartbeat's own periods (its every_s)."""
+    every = d.get("every_s") if d and isinstance(d.get("every_s"), (int, float)) else 10
+    try:
+        limit = float(conf("LSK_GATE_HUNG_S", "60"))
+    except ValueError:
+        limit = 60.0
+    return max(limit, 3 * every)
+
+
+def hung():
+    """The HUNG line when lsk-server's process still runs, by its heartbeat (pid, boot, start time), and that heartbeat
+    is older than hung_limit; '' otherwise (a fresh heartbeat: the usual error or DOWN speaks)."""
+    d = beat_read()
+    st = beat_state(d) if d else ""
+    if not st or time.monotonic() - d["mono"] <= hung_limit(d):
+        return ""
+    age = max(0, int(time.monotonic() - d["mono"]))
+    return (f"HUNG lsk-server on this host runs (pid {d['pid']}) but does not answer; its last heartbeat was {age}s ago"
+            + ("; its process is stopped (SIGSTOP or a debugger)" if st in ("T", "t") else "")
+            + ". Jobs already running go on. Ask the SERVER's user to restart it (SERVER: server/lsk-server.sh restart)")
+
+
+def gate_line_to(state):
+    """Where a DOWN or HUNG line goes: stderr for an events request, and for a framed one once its answer has begun
+    (stdout holds only the event file's bytes, which the CLIENT counts to resume); stdout otherwise."""
+    return sys.stderr if state["events"] or (state["framed"] and state["wrote"]) else sys.stdout
+
+
+def watchdog(state):
+    """While the gate waits for lsk-server's answer: a heartbeat older than LSK_GATE_HUNG_S from a process that still
+    runs means lsk-server stopped serving. The gate says HUNG, on a line of its own, and ends with exit 3, as for
+    DOWN: a job that started goes on, and the CLIENT resumes a command's answer once lsk-server answers again."""
+    while True:
+        time.sleep(min(5.0, max(0.2, hung_limit(beat_read()) / 4)))
+        d = beat_read()
+        if d and time.monotonic() - d["mono"] > hung_limit(d) and beat_state(d):
+            threading.Timer(10, os._exit, (3,)).start()      # a dead link that takes no more ends it all the same
+            state["lock"].acquire(timeout=8)    # no write of the answer's between; held until the end
+            to = gate_line_to(state)
+            if state["mid"] and to is sys.stdout:
+                os.write(sys.stdout.fileno(), b"\n")
+            # never an empty line, should the beat move meanwhile
+            refuse(hung() or down(f"no answer while its heartbeat was older than {hung_limit(d):g} s"), 3, to)
+            os._exit(3)
+
+
+def hangup(fd):
+    """follow (M-3): an answer that can send nothing for an hour. Once the CLIENT's side is gone (sshd closed the
+    gate's stdout: POLLERR on a pipe, POLLHUP on a socket) the gate ends, and lsk-server sees its connection close and
+    ends that follower, which then counts against the CLIENT's limit no longer."""
+    p = select.poll()
+    p.register(fd, 0)                     # no event asked for: an error or a hangup is always told
+    while True:
+        if any(ev & (select.POLLERR | select.POLLHUP | select.POLLNVAL) for _, ev in p.poll()):
+            os._exit(1)
 
 
 def tlog(msg):
@@ -103,7 +295,8 @@ def elog(kind, msg):
             os.replace(f, f.with_name("errors.log.1"))
         peer = sys.argv[1] if len(sys.argv) > 1 else ""
         ip = os.environ.get("SSH_CLIENT", "?").split(" ")[0]
-        req = os.environ.get("SSH_ORIGINAL_COMMAND", "")[:300]
+        # an env=NAME=value word keeps its name only (S-8): a value may be a secret
+        req = re.sub(r"(^|\s)env=([^=\s]*)=\S*", r"\1env=\2=…", os.environ.get("SSH_ORIGINAL_COMMAND", ""))[:300]
         with open(f, "a") as fh:
             fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} lsk-ssh-gate {kind} peer={peer!r} ssh:{ip} "
                      f"request={req!r}: {' | '.join(str(msg).splitlines())}\n")
@@ -115,8 +308,20 @@ def refuse(msg, rc=2, stream=None):
     """Tell the CLIENT, and log it."""
     (stream or sys.stdout).write(msg + "\n")
     (stream or sys.stdout).flush()
-    elog("DOWN" if msg.startswith("DOWN") else "REFUSE", msg)
+    elog(msg.split(" ", 1)[0] if msg.startswith(("DOWN", "HUNG")) else "REFUSE", msg)
     return rc
+
+
+def mismatch(n):
+    """The REFUSE line for a CLIENT that says it speaks protocol n, below the lowest this SERVER serves (PROTOCOL, read
+    at each request, as lsk-job reads it for its announcement), or '': within the range, or no PROTOCOL to read."""
+    p = read_conf(HERE.parent / "PROTOCOL")
+    own, low = p.get("SERVER_PROTOCOL", ""), p.get("SERVER_ACCEPTS_MIN", "")
+    if not (re.match(r"^[0-9]{1,6}$", own) and re.match(r"^[0-9]{1,6}$", low)) or n >= int(low):
+        return ""
+    return (f"REFUSE protocol: this CLIENT speaks Lanstoke protocol {n}; this SERVER (protocol {own}) serves CLIENTs of "
+            f"protocol {low} and later, so nothing ran. Update the CLIENT: CLIENT: lsk-client.sh update, or git pull in "
+            "its clone (ping, help and update still work)")
 
 
 def pushed_project(req):
@@ -130,6 +335,7 @@ def pushed_project(req):
 
 
 def main():
+    os.environ.pop("LSK_SERVER_VIEW", None)     # M-16: the SERVER user's view of every CLIENT: never a CLIENT's
     peer = sys.argv[1] if len(sys.argv) > 1 else ""
     if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$", peer):
         return refuse("REFUSE this key has no peer name; ask the host's user to re-add it with lsk-server.sh add-key")
@@ -140,8 +346,8 @@ def main():
     ip = os.environ.get("SSH_CLIENT", "?").split(" ")[0]
 
     if req.startswith("rsync --server"):
-        if not server_up():
-            return refuse(down(), 3, sys.stderr)
+        if why := server_down():
+            return refuse(hung() or down(why), 3, sys.stderr)
         ws = LSK_HOME / "ws" / peer
         (ws / "_out").mkdir(parents=True, exist_ok=True)
         tlog(f"SYNC {'down' if ' --sender' in req else 'up  '} ssh:{ip} peer={peer}")
@@ -163,20 +369,40 @@ def main():
         return rc
 
     words = req.split()
+    proto = None
+    if words and (m := VERSION_WORD.match(words[0])):     # the CLIENT's protocol number: never one of the job's words,
+        proto, words = int(m.group(1)), words[1:]         # nor counted against the request's limits below
+        req = req[len(m.group(0)):].lstrip()
     stream = words[:1] == ["stream"]
     if stream:
         words = words[1:]
     if not words or len(req) > 4000 or len(words) > 60 or not all(WORD.match(w) for w in words):
         return refuse("REFUSE malformed request. usage: ssh <host> <job> [args]   (try: help)")
+    if proto is not None and words[0] not in NEVER_REFUSED and (wrong := mismatch(proto)):
+        return refuse(wrong)
+    # mid: the bytes written so far end inside a line; wrote: how many; lock: held by each write to stdout, the
+    # answer's and the watchdog's
+    state = {"mid": False, "wrote": 0, "framed": stream, "events": words[0] in ("events", "follow"),
+             "lock": threading.Lock()}
+    threading.Thread(target=watchdog, args=(state,), daemon=True).start()
+    if words[0] == "follow":
+        threading.Thread(target=hangup, args=(sys.stdout.fileno(),), daemon=True).start()
     try:
         token = (LSK_HOME / "server.token").read_text().strip()
-        c = http.client.HTTPConnection("127.0.0.1", port(), timeout=7200)
+    except (OSError, ValueError) as e:
+        why = why_not(e, 0) if isinstance(e, OSError) else "it is not text"
+        with state["lock"]:
+            return refuse(hung() or down(f"its token ~/lsk/server.token cannot be read: {why}"), 3, gate_line_to(state))
+    try:
+        c = connection(7200)
         c.request("POST", "/job", json.dumps({"job": words[0], "args": words[1:]}),
                   {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
-                   "X-LSK-Via": f"ssh:{ip}", "X-LSK-Peer": peer, "X-LSK-Stream": "1" if stream else "0"})
+                   "X-LSK-Via": f"ssh:{ip}", "X-LSK-Peer": peer, "X-LSK-Stream": "1" if stream else "0",
+                   **({"X-LSK-Protocol": str(proto)} if proto is not None else {})})
         r = c.getresponse()
-    except (OSError, ValueError):
-        return refuse(down(), 3)
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        with state["lock"]:
+            return refuse(hung() or down(why_not(e, 7200)), 3, gate_line_to(state))
     stall_s = float(conf("LSK_GATE_STALL_S", "300"))   # sshd takes nothing this long: the link is dead
     sys.stdout.flush()
     fd = sys.stdout.fileno()
@@ -191,7 +417,12 @@ def main():
         while view:                           # never a write that can block: a dead link stops the gate
             if not select.select([], [fd], [], stall_s)[1]:
                 return 3                      # no END line, so the CLIENT resumes when it is back; the job goes on
-            view = view[os.write(fd, view[:PIECE]):]
+            with state["lock"]:
+                n = os.write(fd, view[:PIECE])
+                state["wrote"] += n
+                if n:
+                    state["mid"] = view[n - 1] != 10      # what was written ends inside a line
+            view = view[n:]
     return 0 if r.status == 200 else 2
 
 

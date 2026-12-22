@@ -86,6 +86,9 @@ if [[ -n "${LSK_REAL_AVD:-}" ]]; then
   AVDDIR="$(sed -n 's/^path=//p' "${AVDHOME:-$HOME/.android/avd}/$A.ini" 2>/dev/null)"
   touch "$T/stamp"; sleep 1
   chk "avd start $A"                          0 "booted as emulator-[0-9]+" avd start "$A"
+  # ok or ok (not validated): both resolved a public name; which one an AVD gives is for this run to show
+  has "avd start $A: the guest has a network (L-28)" \
+    "booted as emulator-[0-9]+ in [0-9]+s(, [^;]*(; going on)?)?; network=ok( \(not validated\))?( modem=|;|\$)"
   chk "avd start with another gpu: refused"   2 "runs with gpu=swiftshader_indirect" avd start "$A" gpu=swiftshader
   chk "avd list: running with its gpu"        0 "$A +running .*gpu=swiftshader_indirect" avd list
   chk "logcat-size 1M"                        0 "RESULT device logcat-size pass" device "$A" logcat-size 1M

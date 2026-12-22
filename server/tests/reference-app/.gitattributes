@@ -1,0 +1,4 @@
+# As Gradle writes them: the Unix script with LF, the Windows ones with CRLF, the wrapper jar as bytes
+/gradlew        text eol=lf
+*.bat           text eol=crlf
+*.jar           binary

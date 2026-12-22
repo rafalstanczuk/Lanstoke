@@ -1,0 +1,67 @@
+# answer-caps.tsv: the most lines and bytes of each answer a CLIENT's Claude session reads (M-1).
+# client/tests/client-test.sh checks each row: it plays the answer (its fake ssh, or the real lsk-job for status and
+# jobs), counts what lsk-client.sh prints on stdout and stderr together, as a session's Bash tool gets them, and fails
+# the row whose answer is over its cap; a row the test has no check for fails too. A cap is raised only by a reviewed
+# change of this file, with the reason in its commit message.
+# mode: full (lsk-client.sh --full: every line) | brief (--brief, M-2: the lines client/answer-lines.tsv keeps)
+#   | - (not an lsk-client.sh answer)
+# The project these answers push is a git one: git ignores its local Claude settings and release bundles, and push
+# names them in one line (Step 1.7; 127 bytes here, at most about 260: 8 names in about 160 characters); what its
+# .lskinclude sends, in a second line like it (build-ignored).
+# answer	mode	lines	bytes	what
+build-pass	full	26	1650	build <dir> <task>: a build of 10 tasks that passes, its push and pull
+build-fail	full	41	2150	build <dir> <task>: a build that fails with 2 Kotlin errors
+build-large-pass	full	2101	102150	build <dir> <task>: 2,000 tasks in 200 modules, 40 warnings; passes
+build-large-fail	full	2251	115150	build <dir> <task>: 2,000 tasks; fails with 92 Kotlin errors
+itest-200-pass	full	431	20650	itest <dir> <avd>: an AVD boot, 400 tasks, 200 instrumented tests that pass
+itest-200-fail	full	481	23650	itest <dir> <avd>: the same, 3 tests fail, a crash
+itest-200-nullshots	full	431	20650	itest-200-pass's run, its logcat with 2 null screenshots (L-32): its line, within that pass's caps
+instrument-200-pass	full	2900	120000	device <avd> instrument: 200 tests, am instrument -r's status lines; pass
+instrument-200-fail	full	2950	123000	device <avd> instrument: the same, 3 tests fail with their stacks, a crash
+avd-start	full	10	900	avd start <avd>: a cold boot through every stage (M-6), in a network of its own
+build-pass	brief	9	950	the same build, brief: ACK, artifact, RESULT, a count
+build-fail	brief	19	1300	the same failed build, brief: the errors block whole (9 lines)
+build-large-pass	brief	9	950	2,000 tasks, brief: as short as a small build
+build-large-fail	brief	21	1950	92 Kotlin errors, brief: 10 error lines and a pointer
+build-ignored	brief	10	1350	build <dir> <task>: 41 files git ignores, long names, ten in .lskinclude: push names a few of each, in about 160 characters
+itest-200-pass	brief	13	1350	200 instrumented tests, brief: the AVD's boot, ACK, artifacts, RESULT
+itest-200-fail	brief	33	2700	3 tests fail, brief: 5 crash lines, 10 error lines, the failed tests
+itest-200-nullshots	brief	13	1350	the same, brief: the line kept, within the pass's brief caps
+instrument-200-pass	brief	7	900	am instrument, 200 tests, brief
+instrument-200-fail	brief	16	1750	3 tests fail, brief: 5 crash lines, the failed tests
+avd-start	brief	6	600	the same boot, brief (M-6's cap): ACK, the booted line, RESULT; no stage of a boot that ended booted
+avd-start-refused	brief	6	1150	a boot refused while unauthorized, brief: ACK, its last stage, REFUSE and RESULT (each with the refusal's 340-byte reason), detail; over M-6's 600 bytes, which the reason alone fills twice
+avd-start-takeover	brief	6	1150	a boot taken over (its job killed, M-6), then refused while unauthorized, brief: as avd-start-refused, its stage said again after the takeover line, which a brief leaves out
+detach	brief	4	400	--detach build <dir> <task>: the push line, the line that names what git ignores, one line at the ACK
+wait-pass	-	2	150	wait <job-id> pull=<dir>: a job that passed: its RESULT line, LOCAL results
+wait-fail	-	8	500	wait <job-id> pull=<dir>: a failed build: RESULT, 5 error lines, a pointer, LOCAL results
+watch	-	19	1500	watch <job-id> (M-3 step 2): the longest: a build of 2,000 tasks that installs an SDK and fails 3 unit tests, the 18 change lines a job says at most (4 phases, 7 tenths, 3 failures, 3 stalls with their last output, late), its RESULT
+wait-stall	-	2	400	wait <job-id> on follow, at a stall: the stall line, the quiet: line
+hook-state	-	1	201	update --hook (M-14 a): what the session is told when nothing moved and jobs and AVDs of this CLIENT run there: one line of at most 200 characters
+brief	-	1	290	brief (M-14 b, a SessionStart hook): the JSON note a new session is told, its line at most 200 characters: jobs and AVDs of this CLIENT, and M-10's AVD windows reserved
+brief-stop	-	1	225	brief --stop (M-14 c, a Stop hook): the JSON line the person is shown when a session leaves 9 AVDs and a job there, its line cut to 200 characters by naming fewer
+statusline	-	1	61	statusline (M-15): one segment of a status line, at most 60 characters, for the widest state of 3 labels (12 slots, 6 jobs, 24 AVDs)
+status	full	24	3200	status: the real lsk-job; stub SDK with 4 AVDs and 6 packages, none running (host names and JDKs vary)
+jobs	full	31	6500	jobs: the real lsk-job, 30 records (the most it lists), each with its session's label (M-8)
+jobs-mine	full	10	2200	jobs mine (M-8): the real lsk-job, this session's label on 15 of the 30: the newest 10
+jobs-kind	full	31	9000	jobs kind=gradle,test,instrument,orchestrate (M-13): what results sync asks, read by lsk-client.sh (a session may ask it too); the real lsk-job, 30 builds and tests of a 64-character project, a 32-character label, 7-digit pids, each row ending in its project=, whole (8,550 bytes measured)
+errors-mine	full	10	2000	errors mine (M-12): the real lsk-job, 12 entries of this session as wide as lsk-job writes them: the newest 10, at most 200 bytes each
+results	full	10	1600	results (M-13): read here from an index of 500 lines under a long LSK_OUT, orchestrate jobs with counts and the longest pid, a 64-character project, folders gone: the newest 10, each folder whole
+results-sync	full	1	120	results sync (M-13): 30 ended jobs the index lacks pulled, one failed: one line
+owner-refusal	full	1	240	cancel <job-id> of another session's job (M-8): the real lsk-job's refusal, one line, a 32-character label, the widest job id (the longest kind, a 7-digit pid)
+avd-keep	full	1	120	avd keep <avd> for=120 (M-11): the real lsk-job, an AVD of the longest name (64 characters), the idle limit at 10,000 min: one line
+watch-mine-warning	-	2	260	watch mine (M-11): an AVD of the session's label about to idle out (its name 64 characters, idle=9999m), then the line that none runs, a 32-character label
+watch-mine-end	-	2	280	watch mine (M-11): at its end, the AVDs of the session's label still up in one line, two here (+1 more; the first's name 64 characters, stops-in=99999m), then the line that none runs, a 32-character label
+state-test	full	15	3580	state while a test runs: the real lsk-job; every cut text at its most (the test now 120 bytes, the last output 80, words 80, summaries 120), its AVD kept (M-11: stops-in= and kept=), 10 ended jobs (the most listed), a 32-character label on each (M-8); its ETA at its widest (5 passing runs of its words, 99h59m each: about 66 bytes); its last line the cursor alone and this CLIENT's AVD windows (M-10: their short field at its most, 60 bytes; another CLIENT's not named); measured 3565
+queue	full	4	500	queue (M-9): the real lsk-job; a test of this CLIENT's in the one Gradle slot, 10 jobs in line for it and 10 AVD starts for both AVD slots taken, every label and CLIENT name of 32 characters (shown as another CLIENT: S-8), the widest job id (M-1's cap: the rest a count)
+queue-names	full	4	500	queue (M-9) as above with LSK_QUEUE_NAMES=on (the SERVER user's choice): every other CLIENT by its name of 32 characters
+queued	-	1	200	a QUEUED line of a job in line (M-9) at its widest: the real tickets.queued_text, the widest job id, every count in 2 or 3 digits, its why cut to 90 bytes
+queue-reserve	full	4	500	queue (M-9) as the row queue, with 4 AVD windows open (M-10), 2 of this CLIENT's and 2 of another, each of 10 slots with a 32-character label or name and a 24-character note: one field of the AVD line (at most 125 bytes, the rest a count), no line more, within queue's cap
+reserve	full	1	240	reserve emus 10 for=30 in=120 note=<24 characters> (M-10): the real lsk-job's RESERVED line at its widest: a 32-character label, the widest number, LSK_RESERVE=slot
+reserve-release	full	1	240	reserve release r<n> (M-10): the real lsk-job's released line of that window
+reserve-list	full	12	1700	reserve list (M-10): the real lsk-job, LSK_RESERVE=slot (its longer last line), 12 windows of this CLIENT (more than a CLIENT may make), each open, of 10 slots, a 32-character label and a 24-character note, with two 64-character AVDs in it: it names as many as its 1400-byte budget takes (LIST_BYTES), the rest a count; the line of what windows bind
+skill	-	310	26193	the CLIENT skill, SKILL.md whole: every session that uses Lanstoke loads it (M-17: it does not grow)
+skill-waiting	-	12	1000	the skill's section on waiting (M-17): what to do before a heavy job, --detach and wait
+skill-reference	-	100	8000	the skill's reference.md, whole: build here and test there, release; a session reads it when SKILL.md sends it there
+skill-results	-	100	8000	the skill's results.md, whole: the result lines of a given case; a session reads it when SKILL.md sends it there
+server-state	-	40	5000	lsk-server.sh state (M-16): the SERVER user's view of every CLIENT, the real lsk-job, not a CLIENT's answer: 40 running jobs of two CLIENTs with 32-character names, 64-character projects and labels, 12 AVDs of the longest names, 4 AVD windows, the queue, 12 wide errors; within M-1's cap by construction (a more: line, the last 5 errors kept)
