@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -899,7 +900,8 @@ def server_network(mode):
             subprocess.run(["sudo", "systemctl", "enable", "--now", "avahi-daemon"])
 
 
-SIZING_DEFAULTS = {"LSK_GRADLE_WORKERS": 3, "LSK_MAX_EMUS": 2, "LSK_MAX_GRADLE": 1}     # lsk-job's own defaults
+SIZING_DEFAULTS = {"LSK_GRADLE_WORKERS": 3, "LSK_MAX_EMUS": 2, "LSK_MAX_GRADLE": 1,     # lsk-job's own defaults
+                   "LSK_CPUS_PER_AVD": 2}
 
 
 def mem_total_gb():
@@ -914,12 +916,15 @@ def mem_total_gb():
 
 def sizing_proposal():
     """Limits from this machine's CPUs and memory: a build's workers (all CPUs but one; each job is then
-    sized from the load when it starts), AVDs at once (about 4 GB each, after 6 GB for the owner's own
-    use and a build), and Gradle jobs at once (two from 8 CPUs and 24 GB; a second one still waits for
-    LSK_GRADLE_MIN_MB available)."""
-    cpus, gb = os.cpu_count() or 1, mem_total_gb()
-    return ({"LSK_GRADLE_WORKERS": max(1, cpus - 1), "LSK_MAX_EMUS": max(1, min(4, int((gb - 6) // 4))),
-             "LSK_MAX_GRADLE": 2 if cpus >= 8 and gb >= 24 else 1},
+    sized from the load when it starts), Gradle jobs at once (two from 8 CPUs and 24 GB; a second one still waits for
+    LSK_GRADLE_MIN_MB available), the CPUs counted for each AVD and each build (L-29: 1 below 4 CPUs, where 2 would
+    leave a build beside an AVD no room at all; else a quarter of the CPUs, 2 to 4), and AVDs at once: about 4 GB
+    each after 6 GB for the owner's own use and a build, and no more than that CPU rule admits (a first AVD, then
+    each one more only with room for a build beside them: the CPUs // that count - 1, at least 1)."""
+    cpus, gb = int(os.environ.get("LSK_SETUP_CPUS") or 0) or os.cpu_count() or 1, mem_total_gb()     # tests set CPUs
+    per = 1 if cpus < 4 else max(2, min(4, cpus // 4))
+    return ({"LSK_GRADLE_WORKERS": max(1, cpus - 1), "LSK_MAX_EMUS": max(1, min(4, int((gb - 6) // 4), cpus // per - 1)),
+             "LSK_MAX_GRADLE": 2 if cpus >= 8 and gb >= 24 else 1, "LSK_CPUS_PER_AVD": per},
             f"{cpus} CPUs, {gb:.0f} GB memory")
 
 
@@ -937,7 +942,7 @@ def server_sizing(mode, conf):
         info(f"sizing: install proposes {text} (measured {measured}; Lanstoke's defaults until then)")
         return
     if confirm(f"sizing from this SERVER ({measured}): {text} (a build's workers at most, AVDs and Gradle jobs "
-               f"at once). Save it in lsk.local.conf?", default_yes=True):
+               f"at once, the CPUs each AVD takes). Save it in lsk.local.conf?", default_yes=True):
         conf_set({k: str(v) for k, v in missing.items()})
     else:
         info("sizing: Lanstoke's defaults kept (" + " ".join(f"{k}={SIZING_DEFAULTS[k]}" for k in missing) + ")")
@@ -956,12 +961,15 @@ def server_pong(conf):
 
 
 def server_running(conf):
-    pid = lsk_home(conf) / "server.pid"
+    """Whether the pid server.pid names is a live lsk-server: its command line runs lsk-server.py, as lsk-server.sh
+    checks it. A pid the system gave another process since (the server gone, the file left) is not it: never stopped
+    or reported running as the server."""
     try:
-        os.kill(int(pid.read_text().strip()), 0)
-        return True
+        pid = int((lsk_home(conf) / "server.pid").read_text().strip())
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if pid > 0 else []
     except (OSError, ValueError):
         return False
+    return any(a == b"lsk-server.py" or a.endswith(b"/lsk-server.py") for a in args)
 
 
 def server_process(mode, conf, args):
@@ -1135,6 +1143,17 @@ def migrate_conf(mode):
     return True
 
 
+def home_server_pid(home):
+    """The pid <home>/server.pid names while that process is the server: lna-server.py (from before the rename) or
+    lsk-server.py by its command line, else None. Only the installers know the old name (server_running does not)."""
+    try:
+        pid = int((home / "server.pid").read_text().strip())
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if pid > 0 else []
+    except (OSError, ValueError):
+        return None
+    return pid if any(os.path.basename(a) in (b"lna-server.py", b"lsk-server.py") for a in args) else None
+
+
 def migrate_home(mode, conf):
     """SERVER: ~/lna -> ~/lsk, after a y and only while nothing of Lanstoke's runs; an explicit LSK_HOME stays."""
     old, new = HOME / "lna", HOME / "lsk"
@@ -1170,11 +1189,20 @@ def migrate_home(mode, conf):
                    f"stay as they are; the server is stopped first and started again later)?", default_yes=True):
         fail(f"home: {old} not moved, and Lanstoke uses only {new}: nothing else done")
         return False
-    if server_running(conf):
-        r = run([REPO / "server" / "lsk-server.sh", "stop"], timeout=60, env=dict(os.environ, LSK_HOME=str(old)))
-        if r.returncode != 0:
-            fail(f"home: the server did not stop ({(r.stdout + r.stderr).strip()[-200:]}): {old} not moved; {again}")
+    if pid := home_server_pid(old):        # stopped as lsk-server.sh stop does: TERM (CONT for a stopped one)
+        for sig in (signal.SIGTERM, signal.SIGCONT):
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        for _ in range(50):
+            if home_server_pid(old) != pid:
+                break
+            time.sleep(0.1)
+        else:
+            fail(f"home: the server (pid {pid}) did not stop within 5 s: {old} not moved; {again}")
             return False
+        (old / "server.pid").unlink(missing_ok=True)
     busy = lna_busy(old)
     if busy:
         fail(f"home: {old} not moved, these started meanwhile: {busy_text(busy)}; {again}")
@@ -1292,6 +1320,8 @@ def server_install(mode, args):
     server_requests(mode, read_conf())
     server_errors(read_conf())
     server_process(mode, read_conf(), args)
+    # M-19: named only; the installer never starts the live status page and installs no autostart for it
+    info("Live status page: server/lsk-server.sh view (off until you run it)")
     fp = server_host_key(mode)
     ips = run(["hostname", "-I"]).stdout.split()
     if fp:
@@ -1910,6 +1940,7 @@ def client_links(mode, conf, args):
     skills = skills or str(HOME / ".claude" / "skills")
     link(REPO / "client" / "skills" / "lsk-android-remote", Path(skills) / "lsk-android-remote", mode, "Claude skill")
     client_hook(Path(skills) / "lsk-android-remote" / "SKILL.md")
+    client_claude_hooks(mode, conf, args)
 
 
 def client_hook(skill_md):
@@ -1935,6 +1966,176 @@ def client_hook(skill_md):
              "(macOS: brew install coreutils)")
 
 
+# M-14 (b, c): two hooks in Claude Code's user settings, each added only after a typed y. Claude Code runs a
+# SessionStart hook's command as a session starts and gives Claude what it prints as JSON (additionalContext); a Stop
+# hook's systemMessage is shown to the person, and the session stops all the same. A "no" is kept in lsk.local.conf
+# (LSK_BRIEF_HOOK=no, LSK_STOP_HOOK=no): install asks again only with --reconfigure
+CLAUDE_HOOKS = (
+    ("SessionStart", "LSK_BRIEF_HOOK", "lsk-client.sh brief 2>/dev/null; exit 0",
+     "a SessionStart hook: as each Claude Code session starts, one line tells it what of this CLIENT runs, waits or "
+     "is reserved on the SERVER (lsk-client.sh brief: at most 5 s, nothing when nothing runs)"),
+    ("Stop", "LSK_STOP_HOOK", "lsk-client.sh brief --stop 2>/dev/null; exit 0",
+     "a Stop hook: when a session stops and leaves an AVD up or a job running there, you see one line, once for "
+     "each change (lsk-client.sh brief --stop; the session stops all the same)"),
+)
+
+
+def claude_settings():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude") / "settings.json"
+
+
+def read_settings(path):
+    """(settings, text, why): Claude Code's settings as a dict ({} with no file), its text; or None and why it is
+    left alone: not JSON, not an object, or hooks (or one of the two events) not of the shape Claude Code reads."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, "", ""
+    except (OSError, UnicodeDecodeError) as e:
+        return None, "", f"cannot be read ({e})"
+    try:
+        d = json.loads(text) if text.strip() else {}
+    except ValueError as e:
+        return None, text, f"is not valid JSON ({e})"
+    if not isinstance(d, dict):
+        return None, text, "is not a JSON object"
+    if not isinstance(d.get("hooks", {}), dict):
+        return None, text, '"hooks" is not an object'
+    for event, _key, _cmd, _what in CLAUDE_HOOKS:
+        if not isinstance(d.get("hooks", {}).get(event, []), list):
+            return None, text, f'"hooks"."{event}" is not a list'
+    return d, text, ""
+
+
+def is_brief_hook(one, event):
+    c = one.get("command") if isinstance(one, dict) else None
+    return isinstance(c, str) and "lsk-client.sh brief" in c and ("--stop" in c) == (event == "Stop")
+
+
+def has_brief_hook(d, event):
+    return any(is_brief_hook(one, event) for group in d.get("hooks", {}).get(event, []) if isinstance(group, dict)
+               for one in (group.get("hooks") if isinstance(group.get("hooks"), list) else []))
+
+
+def write_settings(path, d, text):
+    """d into the settings file, in place of the file a link names: its mode kept, its indentation followed, its
+    other text (keys, their order, any language) as it was; written whole beside it, then moved over it."""
+    real = Path(os.path.realpath(path))
+    real.parent.mkdir(parents=True, exist_ok=True)
+    m = re.search(r"\n([ \t]+)\S", text)
+    indent = m.group(1) if m else 2
+    mode = real.stat().st_mode & 0o7777 if real.exists() else 0o600
+    tmp = real.with_name(real.name + ".lsk-tmp")
+    data = (json.dumps(d, indent=indent, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        # made with its final mode (never the umask's, not for a moment), and only by this run (O_EXCL)
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+    except FileExistsError:
+        tmp.unlink()                             # one a killed run left
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, mode)                      # the umask takes bits off at creation
+        os.replace(tmp, real)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def edit_settings(path, change, what):
+    """Claude Code's settings read afresh right before they are written (Claude Code may have changed them since
+    they were first read, while the person answered), change(d) applied to that copy, then written. A file no longer
+    of a shape read here, or one that cannot be written, is left as it is: a warning saying why, then <what>; False."""
+    d, text, why = read_settings(path)
+    if d is None:
+        warn(f"Claude Code settings: {path} {why} (changed since it was read): left as it is; {what}")
+        return False
+    if not change(d):
+        return True
+    try:
+        write_settings(path, d, text)
+    except OSError as e:
+        warn(f"Claude Code settings: {path} could not be written ({e}): {what}")
+        return False
+    return True
+
+
+def client_claude_hooks(mode, conf, args):
+    path = claude_settings()
+    d, text, why = read_settings(path)
+    if d is None:
+        warn(f"Claude Code settings: {path} {why}: left as it is; its SessionStart and Stop hooks were not looked at "
+             f"(lsk-client.sh brief, brief --stop). Fix the file, then client/install.sh again")
+        return
+    for event, key, cmd, what in CLAUDE_HOOKS:
+        if has_brief_hook(d, event):
+            ok(f"Claude Code {event} hook: in {path} ({cmd.split(' 2>')[0]}; lsk-client.sh hook shows what it says)")
+            continue
+        declined = (conf.get(key) or "").lower() in ("no", "off", "0")
+        if mode == "check" or (declined and not args.reconfigure):
+            info(f"Claude Code {event} hook: not in {path} "
+                 + ("(declined: client/install.sh --reconfigure offers it again)" if declined
+                    else "(client/install.sh offers it)"))
+            continue
+        a = ask(f"add {what} to {path}? [y/N]")
+        if a is None:
+            say("skip", f"no terminal to ask on: the Claude Code {event} hook is not added")
+            continue
+        if a.lower() not in ("y", "yes"):
+            info(f"Claude Code {event} hook: not added")
+            conf_set({key: "no"})
+            continue
+        race = os.environ.get("LSK_SETUP_SETTINGS_RACE")    # tests only: a command run between the answer and the write
+        if race:
+            subprocess.run(["sh", "-c", race], check=False)
+
+        def add(fresh, event=event, cmd=cmd):
+            if has_brief_hook(fresh, event):
+                return False
+            fresh.setdefault("hooks", {}).setdefault(event, []).append(
+                {"hooks": [{"type": "command", "command": cmd, "timeout": 10}]})
+            return True
+        if not edit_settings(path, add, f"the {event} hook not added"):
+            break                                   # the next hook would meet the same file
+        did(f"Claude Code {event} hook added to {path}: {cmd}")
+        if conf.get(key):
+            conf_set({key: "yes"})
+
+
+def claude_hooks_removal():
+    """For clean: (what, how) to take this CLIENT's two hooks out of Claude Code's settings, or None."""
+    path = claude_settings()
+    d, _text, _why = read_settings(path)
+    if not d or not any(has_brief_hook(d, event) for event, _k, _c, _w in CLAUDE_HOOKS):
+        return None
+
+    def take_out(d):
+        if not any(has_brief_hook(d, event) for event, _k, _c, _w in CLAUDE_HOOKS):
+            return False
+        hooks = d["hooks"]
+        for event, _key, _cmd, _what in CLAUDE_HOOKS:
+            groups = []
+            for group in hooks.get(event, []):
+                if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                    left = [one for one in group["hooks"] if not is_brief_hook(one, event)]
+                    if not left and len(left) < len(group["hooks"]):
+                        continue                    # a group that held only this hook goes with it
+                    group = dict(group, hooks=left)
+                groups.append(group)
+            if groups:
+                hooks[event] = groups
+            elif event in hooks:
+                del hooks[event]
+        if not hooks:
+            del d["hooks"]
+        return True
+
+    def remove():
+        edit_settings(path, take_out, "the hooks lsk-client.sh brief and brief --stop not removed")
+    return f"remove the hooks lsk-client.sh brief and brief --stop from {path}", remove
+
+
 def client_contact(mode, server, peer):
     cli = REPO / "client" / "lsk-client.sh"
     env = dict(os.environ, LSK_CONF=str(CONF), LSK_NO_CACHE="1" if mode == "check" else "")
@@ -1950,6 +2151,13 @@ def client_contact(mode, server, peer):
             fail(f"SERVER {server} does not accept this CLIENT's key yet. Push this clone (git push), then on "
                  f"the SERVER run: server/install.sh update   (it asks you to accept CLIENT {peer})")
         return
+    elif "HUNG " in out:                              # its process runs but does not answer (heartbeat)
+        fail(f"SERVER {server}: Lanstoke runs there but does not answer. On the SERVER run: server/lsk-server.sh restart")
+        return
+    elif "DOWN lsk-server is running" in out:         # its process lives, the request got no answer (why: errors.log)
+        fail(f"SERVER {server}: Lanstoke runs there but did not answer ({out.split('did not answer: ', 1)[-1][:160]}). "
+             "On the SERVER: ~/lsk/logs/errors.log says why; if it stays so, server/lsk-server.sh restart")
+        return
     elif "DOWN " in out or "not running" in out:     # DOWN: the gate's line since L-12; older SERVERs: REFUSE
         fail(f"SERVER {server}: Lanstoke is not running there. On the SERVER run: server/install.sh")
         return
@@ -1958,6 +2166,11 @@ def client_contact(mode, server, peer):
         return
     srv = run([cli, "help"], env=env, timeout=60).stdout
     m = re.search(r"^lsk-server commit (\S+)", srv, re.M)
+    # the protocols (ROADMAP Step 2d): its fit line names the side to update when they do not fit
+    ver = run([cli, "version"], env=env, timeout=60)
+    fit = next((line for line in ver.stdout.splitlines() if line.startswith("fit: ")), "")
+    if fit:
+        (ok if ver.returncode == 0 else fail)(f"protocols {fit}")
     st = run([cli, "status"], env=env, timeout=60).stdout
     upd = next((line for line in st.splitlines() if line.startswith("update from CLIENTs:")), "")
     remote = upd.startswith("update from CLIENTs: on")
@@ -2012,6 +2225,9 @@ def client_clean(args):
         if a and pinned(a):
             plan.append((f"remove the pinned host key {a} from {known_hosts()} (ssh-keygen -R)",
                          lambda a=a: run(["ssh-keygen", "-R", a, "-f", known_hosts()])))
+    hooks = claude_hooks_removal()          # M-14 (b, c): only the two hooks install added; the rest of the file stays
+    if hooks:
+        plan.append(hooks)
     for cache in (HOME / ".cache" / "lsk", HOME / ".cache" / "lna"):
         if cache.exists():
             plan.append((f"delete {cache}", lambda cache=cache: shutil.rmtree(cache)))

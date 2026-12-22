@@ -1,8 +1,8 @@
 # Benchmark: APK hashes in lna's answers, and what a CLIENT's Claude session spends
 
-> Recorded before the rename to Lanstoke: the commands, paths and keys below carry their names from then
-> (`lna-client.sh` is `lsk-client.sh` now, `LNA_` keys are `LSK_` keys). The harness is
-> `server/tests/bench-client-tokens.sh` under its new names.
+> Recorded before the rename to Lanstoke: the commands, paths and keys of the record below carry their names
+> from then (`lna-client.sh` is `lsk-client.sh` now, `LNA_` keys are `LSK_` keys). The harness is
+> `server/tests/bench-client-tokens.sh` under its new names; "Running it again" uses them.
 
 Measured 2026-12-15. The change: every answer names the SHA-256 of each APK a build sends back, a test ran
 or `install` put on the AVD (`artifact: … sha256=`, `apk from an earlier job … sha256=`, `tested builds,
@@ -100,9 +100,9 @@ services crashed during it, and lna prints a test job's device crashes; unrelate
 
 ```
 # CLIENT: the local SERVER on a commit, then answers, calibration and sessions (see the script's header)
-LNA_BENCH_PROJECT=<a test project> server/tests/bench-client-tokens.sh run <git-ref> before 5
-LNA_BENCH_PROJECT=<a test project> server/tests/bench-client-tokens.sh run <git-ref> after 5
+LSK_BENCH_PROJECT=<a test project> server/tests/bench-client-tokens.sh run <git-ref> before 5
+LSK_BENCH_PROJECT=<a test project> server/tests/bench-client-tokens.sh run <git-ref> after 5
 server/tests/bench-client-tokens.sh report
 ```
 
-The sessions' transcripts hold the machine's own paths: keep them (`LNA_BENCH_OUT`) out of the repository.
+The sessions' transcripts hold the machine's own paths: keep them (`LSK_BENCH_OUT`) out of the repository.

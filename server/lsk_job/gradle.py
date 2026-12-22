@@ -7,7 +7,7 @@ import re
 import time
 from pathlib import Path
 
-from . import settings, avds, box, devices, emu, jdk, jobio, locks, sdk
+from . import settings, avds, box, devices, emu, jdk, jobio, locks, overview, sdk, watch
 
 
 # ----------------------------------------------------------------- gradle
@@ -121,7 +121,9 @@ def collect(proj, t0):
     for build, name in build_dirs(proj):
         root = settings.BOX_TMP if build.is_relative_to(settings.BOX_TMP) else settings.WS
         for sub in ("outputs/apk", "outputs/bundle", "outputs/aar", "outputs/androidTest-results",
-                    "outputs/connected_android_test_additional_output", "reports", "test-results"):
+                    "outputs/connected_android_test_additional_output",
+                    "outputs/mapping", "outputs/native-debug-symbols",     # a release's R8 mapping and native symbols
+                    "reports", "test-results"):
             src = build / sub
             if not src.is_dir() or src.is_symlink():
                 continue
@@ -162,21 +164,55 @@ def earlier_apks(proj, t0, limit=20):
     return hashed, max(0, len(found) - limit)
 
 
-def suite_counts(x):
+TAG_MAX = 4096                # a start tag of a TEST-*.xml longer than this is no tag to count
+ANGLE = re.compile(r"[<>]")
+
+
+def start_tags(txt, name):
+    """(start, end) of each <name ...> start tag in txt, at most TAG_MAX characters, one that holds a '<' none. One
+    pass: each look for the tag's end stops at the next '<', where the next tag begins, so a file the CLIENT's build
+    wrote costs time in proportion to its size, whatever it holds (a regex's [^>]* from every <name scanned to the
+    file's end: quadratic, and the GIL held throughout)."""
+    key, out, i = "<" + name, [], 0
+    while (i := txt.find(key, i)) >= 0:
+        j = i + len(key)
+        if j < len(txt) and (txt[j].isalnum() or txt[j] in "_-.:"):      # <testsuites is no <testsuite
+            i = j
+            continue
+        m = ANGLE.search(txt, j, j + TAG_MAX)
+        if m and m.group() == ">":
+            out.append((i, m.end()))
+        i = j
+    return out
+
+
+def attr_count(tag, k):
+    return int((re.search(rf'\s{k}="([0-9]{{1,7}})"', tag) or [0, 0])[1])
+
+
+def suite_counts(x, got=None, names=True):
     """(tests, failures + errors, failed Class#method names) of one TEST-*.xml. A JVM test task writes one
     <testsuite> a file; AGP's connected tests write one file a device, a <testsuites> root over a <testsuite> for
     each class (on the SERVER: 209 tests, of which only the first class's 2 were counted). The root's totals count
-    when it has them, else the sum of every <testsuite>."""
-    txt = x.read_text(errors="replace")[:20_000_000]
-    g = lambda tag, k: int((re.search(rf'\b{k}="(\d+)"', tag) or [0, 0])[1])
-    root = re.search(r"<testsuites\b[^>]*>", txt)
-    tags = ([root.group(0)] if root and re.search(r'\btests="\d+"', root.group(0))
-            else [s.group(0) for s in re.finditer(r"<testsuite\b[^>]*>", txt)])
-    tests = sum(g(t, "tests") for t in tags)
-    fails = sum(g(t, "failures") + g(t, "errors") for t in tags)
-    names = [f"{tc.group(2)}#{tc.group(1)}"
-             for tc in re.finditer(r'<testcase name="([^"]+)" classname="([^"]+)"[^>]*>\s*<(failure|error)', txt)]
-    return tests, fails, names
+    when it has them, else the sum of every <testsuite>. Read following no link (S-4; got: what read_under gave).
+    Linear in the file's size (start_tags); names=False: the counts only (the live count, TestFiles)."""
+    got = got or jobio.read_under(x)
+    if not got:
+        return 0, 0, []
+    txt = got[0].decode(errors="replace")
+    root = [txt[a:b] for a, b in start_tags(txt, "testsuites")[:1]]
+    tags = root if root and re.search(r'\stests="[0-9]', root[0]) else [txt[a:b] for a, b in start_tags(txt, "testsuite")]
+    tests = sum(attr_count(t, "tests") for t in tags)
+    fails = sum(attr_count(t, "failures") + attr_count(t, "errors") for t in tags)
+    failed = []
+    for a, b in start_tags(txt, "testcase") if names else ():
+        if not txt[b:b + 256].lstrip().startswith(("<failure", "<error")):
+            continue
+        tag = txt[a:b]
+        n, c = re.search(r'\sname="([^"]{1,512})"', tag), re.search(r'\sclassname="([^"]{1,512})"', tag)
+        if n and c:
+            failed.append(f"{c[1]}#{n[1]}")
+    return tests, fails, failed
 
 
 def test_summary(proj, t0, skip=()):
@@ -187,13 +223,65 @@ def test_summary(proj, t0, skip=()):
     failed = []
     xmls = [x for b, _ in build_dirs(proj) for sub in ("test-results", "outputs") if (b / sub).is_dir()
             for x in (b / sub).rglob("TEST-*.xml")]
-    for x in xmls:
-        if x.is_symlink() or x.stat().st_mtime < t0 - 1 or x in skip:
+    for x in xmls:                                           # only a file written since: its time from its fd,
+        got = None if x in skip else jobio.read_under(x, since=t0 - 1)   # before any read, never through a link
+        if not got:
             continue
-        n, f, names = suite_counts(x)
+        n, f, names = suite_counts(x, got)
         tests, fails = tests + n, fails + f
         failed += names
     return tests, fails, failed[:20]
+
+
+class TestFiles:
+    """The TEST-*.xml a running Gradle job wrote so far (M-5): counted from its watcher's thread every
+    watch.TESTS_EVERY_S, for state only. A file under a build folder's test-results/ written since the job started,
+    read following no link (S-4), and read again only when its size or time changed; the build folders found anew at
+    every 4th count (a walk of the project). Of each file only its first READ_MAX bytes (a JVM test task's totals are
+    in its first tag), and READ_PASS_MAX bytes a count in all, each file counted as what it read, a page at least (so
+    1000 small files are one count, never 32 a count): the files past that wait for the next count.
+    {classes: files, done: tests, failed: failures + errors}, or None."""
+    READ_MAX, READ_PASS_MAX, READ_MIN = 256 * 1024, 8 * 1024 * 1024, 4096
+
+    def __init__(self, proj, t0):
+        self.proj, self.t0, self.n, self.tops, self.seen = proj, t0, 0, [], {}
+
+    def __call__(self):
+        if self.n % 4 == 0:
+            self.tops = [b / "test-results" for b, _ in build_dirs(self.proj)]
+        self.n += 1
+        files = tests = fails = read = 0
+        for top in self.tops:
+            if top.is_symlink():
+                continue
+            for root, _, names in os.walk(top):                  # never follows a link below top
+                for name in names:
+                    if not (name.startswith("TEST-") and name.endswith(".xml")):
+                        continue
+                    x = Path(root) / name
+                    try:
+                        st = os.lstat(x)
+                    except OSError:
+                        continue
+                    if st.st_mtime < self.t0 - 1:
+                        continue
+                    if (c := self.seen.get(x)) is None or c[0] != (st.st_size, st.st_mtime_ns):
+                        if read >= self.READ_PASS_MAX:                 # the next count reads it
+                            continue
+                        got = jobio.read_under(x, self.READ_MAX, since=self.t0 - 1)
+                        read += max(len(got[0]) if got else 0, self.READ_MIN)   # what it read; a file costs a page
+                        n, f, _ = suite_counts(x, got, names=False) if got else (0, 0, [])
+                        c = self.seen[x] = ((st.st_size, st.st_mtime_ns), n, f, bool(got))  # not read again
+                    if c[3]:                                   # a link, a FIFO: no file of its tests
+                        files, tests, fails = files + 1, tests + c[1], fails + c[2]
+        return {"classes": files, "done": tests, "failed": fails} if files else None
+
+
+def gradle_run(proj, gargs, serial, env):
+    """One Gradle run in the box; its answer shows AGP's count lines folded (M-5: watch.AgpFold), its log all of them."""
+    with jobio.folded(watch.AgpFold()):
+        return box.box_run([str(proj / "gradlew"), "--console=plain", *gargs], proj, box.box_env(serial, env),
+                           int(settings.CONF["LSK_GRADLE_MAX_MIN"]) * 60)
 
 
 # a task Gradle did not run now (--console=plain prints its outcome after its path); L-16
@@ -270,10 +358,10 @@ ARCH = re.compile(r"amd64|x86[-_]64|x64|aarch64|arm64|i[36]86|ppc64le|s390x", re
 
 def pinned_java_home(proj):
     """org.gradle.java.home in the project's gradle.properties (the last one counts, as in Java), or None."""
-    try:
-        text = (proj / "gradle.properties").read_text(errors="replace")
-    except OSError:
+    got = jobio.read_under(proj / "gradle.properties", limit=1_000_000)     # following no link (S-4)
+    if not got:
         return None
+    text = got[0].decode(errors="replace")
     pin = None
     for line in text.splitlines():
         line = line.strip()
@@ -329,14 +417,14 @@ def java_home_arg(proj):
 
 
 @contextlib.contextmanager
-def test_bridge(serial, adb_target):
+def test_bridge(serial, adb_target, no_queue=False):
     """A test job's way from its box to its AVD, checked against the box that runs it (box_start may keep a box
     on this host's network while another build of this CLIENT runs in it): an AVD of its own network through
     the bridge, from a box of its own network only; an AVD on this host's network from a box on it."""
     if not serial or settings.CONF["LSK_SANDBOX"] != "1":
         yield
         return
-    box.box_start()
+    box.box_start(no_queue=no_queue)
     net = {True: "a network of its own", False: "this host's network"}
     box_own = box.box_net_mode() == "own"
     if box_own != bool(adb_target):
@@ -349,7 +437,24 @@ def test_bridge(serial, adb_target):
         yield
 
 
-def do_gradle(proj_name, args, serial=None, kind="gradle", replace=False):
+def queue_check(proj_name, test_avd=None, own_proj=False):
+    """queue=no (L-22): refuse now, before an ACK (and before a test's AVD boots), where the job would wait: its
+    project's lock (unless own_proj: this job holds it), this CLIENT's adb bridge (a test on an AVD of its own network),
+    a Gradle slot (free, memory, CPUs), or this host's own Gradle use. What is free now may be taken first: then the
+    lock itself refuses, as at once."""
+    for name in ([] if own_proj else [f"proj@{settings.PEER}@{proj_name}"]) + (
+            [f"adb@{settings.PEER}"] if test_avd and box.net_own() else []):
+        if locks.recheck(lambda: locks.lock_held(name)):
+            raise jobio.Refuse(f"busy (queue=no): {settings.HOST}/{name} held by {locks.holder_text(name)}")
+    if why := locks.recheck(locks.GradleSlot(0, own_avd=test_avd).why_not):
+        raise jobio.Refuse(f"busy (queue=no): {settings.HOST}/gradle {why}")
+    if who := locks.local_user("gradle"):
+        raise jobio.Refuse(f"busy (queue=no): {settings.HOST}/gradle in local use: {who}")
+
+
+def do_gradle(proj_name, args, serial=None, kind="gradle", replace=False, no_queue=False, proj_lock=None):
+    """A Gradle job in proj_name, on serial for a test. proj_lock: the project's lock, which the caller holds already
+    (a queue=no test takes it before its AVD boots, L-22); else taken here."""
     proj = jobio.project_dir(proj_name)
     env, rest = split_env(args)
     gargs = gradle_args(rest)
@@ -364,39 +469,52 @@ def do_gradle(proj_name, args, serial=None, kind="gradle", replace=False):
             raise jobio.Refuse(f"avd {avd} runs on {'a network of its own' if own_avd else "this host's network"} (started "
                                f"before LSK_NETWORK={settings.CONF['LSK_NETWORK']} took effect on {settings.HOST}), which a "
                                f"build here cannot reach: avd stop {avd}, then send the test again")
-        adb_target = d["adb"] if own_avd else None
-    jobio.job_start(kind, [kind, proj_name, *args])
+        if own_avd and not emu.own_ready(d):
+            raise jobio.Refuse(f"avd {d['avd']}: its own adb server is not ready, or gone (or it started before {settings.HOST} "
+                               f"checked its sockets); avd stop {d['avd']}, then avd start {d['avd']}")
+        adb_target = (lambda: emu.own_connect(d, "adb")) if own_avd else None
+    test_avd = (emu.state_of_serial(serial) or {}).get("avd") if serial else None    # its own AVD: no CPU check for it
+    if no_queue:
+        queue_check(proj_name, test_avd, own_proj=proj_lock is not None)
+    jobio.job_start(kind, [kind, proj_name, *args], avd=test_avd)
     jobio.say(f"ACK {jobio.JOB_ID} started gradle {' '.join(gargs)} in {proj_name}" + (f" on {serial}" if serial else ""))
+    watch.set_phase("queue")                               # its turn: a wait, never quiet
     if env:
         jobio.say(f"env: {' '.join(sorted(env))}")
     gargs += java_home_arg(proj)
     t0 = time.time()
     verdict, rc, log_from = "fail", 1, 0
+    loadw = overview.LoadWatch()
     if serial:
         devices.device_logs_start(serial)
     try:
         end = time.time() + int(settings.CONF["LSK_QUEUE_MIN"]) * 60
         # never two jobs in one project; then one of the host's Gradle slots, within the same wait
-        with locks.Lock(f"proj@{settings.PEER}@{proj_name}", wait_s=int(settings.CONF["LSK_QUEUE_MIN"]) * 60), \
-                (locks.Lock(f"adb@{settings.PEER}", wait_s=max(0, int(end - time.time()))) if adb_target   # one box port 5037
-                 else contextlib.nullcontext()), \
-                locks.GradleSlot(wait_s=max(0, int(end - time.time()))), \
-                test_bridge(serial, adb_target):
+        # queue=no (L-22): each of these refuses at once instead of QUEUED
+        with (contextlib.nullcontext() if proj_lock else
+              locks.Lock(f"proj@{settings.PEER}@{proj_name}", wait_s=int(settings.CONF["LSK_QUEUE_MIN"]) * 60,
+                         no_queue=no_queue)), \
+                (locks.Lock(f"adb@{settings.PEER}", wait_s=max(0, int(end - time.time())), no_queue=no_queue)
+                 if adb_target else contextlib.nullcontext()), \
+                locks.GradleSlot(wait_s=max(0, int(end - time.time())), own_avd=test_avd, no_queue=no_queue), \
+                test_bridge(serial, adb_target, no_queue):
             # local use: hold who gradle; Lanstoke's own other builds are told apart by their workspace dir
-            locks.wait_local("gradle", int(settings.CONF["LSK_QUEUE_MIN"]) * 60)
+            locks.wait_local("gradle", int(settings.CONF["LSK_QUEUE_MIN"]) * 60, no_queue=no_queue)
+            if no_queue and settings.CONF["LSK_SANDBOX"] == "1":
+                box.box_start(no_queue=True)               # its box now, so box_run below finds it started (L-22)
             if not any(WORKERS.match(a) for a in gargs):            # sized now, after any wait
                 n, why = job_workers()
                 gargs.append(f"--max-workers={n}")
                 jobio.say(f"workers: {n} ({why})")
-            (proj / "gradlew").chmod(0o755)
-            rc = box.box_run([str(proj / "gradlew"), "--console=plain", *gargs], proj, box.box_env(serial, env),
-                         int(settings.CONF["LSK_GRADLE_MAX_MIN"]) * 60)
+            loadw.start()                                  # the host's load from here to the run's end (L-36)
+            # watched, never stopped (W-1); its tests counted as they run (M-5): AGP's own lines, else TEST-*.xml
+            watch.set_phase("build", watched=True, procs=box.run_procs, probe=TestFiles(proj, t0))
+            jobio.chmod_under(proj / "gradlew", 0o755)     # through no link: never another file of this host's
+            rc = gradle_run(proj, gargs, serial, env)
             if rc not in (0, 124, 255) and sdk.sdk_auto_install():
                 jobio.say(f"building again, now that {settings.HOST}'s SDK has what the build asked for")
-                jobio.LOGF.flush()
-                log_from = (settings.LOGS / f"{jobio.JOB_ID}.log").stat().st_size
-                rc = box.box_run([str(proj / "gradlew"), "--console=plain", *gargs], proj, box.box_env(serial, env),
-                             int(settings.CONF["LSK_GRADLE_MAX_MIN"]) * 60)
+                log_from = jobio.log_pos()
+                rc = gradle_run(proj, gargs, serial, env)
             # install=replace (L-18): an app on the AVD signed with another key goes for this session, and the test
             # runs once more; at most twice (the app, then its test APK), as the SDK's own retry above
             for _ in range(2):
@@ -407,10 +525,8 @@ def do_gradle(proj_name, args, serial=None, kind="gradle", replace=False):
                 jobio.say(note + ("; testing again" if gone else "; not testing again"))
                 if not gone:
                     break
-                jobio.LOGF.flush()
-                log_from = (settings.LOGS / f"{jobio.JOB_ID}.log").stat().st_size
-                rc = box.box_run([str(proj / "gradlew"), "--console=plain", *gargs], proj, box.box_env(serial, env),
-                                 int(settings.CONF["LSK_GRADLE_MAX_MIN"]) * 60)
+                log_from = jobio.log_pos()
+                rc = gradle_run(proj, gargs, serial, env)
             if serial and rc not in (0, 124, 255) and not replace and (
                     pkg := devices.incompatible_pkg(jobio.job_log(log_from))):
                 jobio.say(f"hint: {pkg} on the AVD is signed with another key: add install=replace to uninstall it for "
@@ -418,6 +534,8 @@ def do_gradle(proj_name, args, serial=None, kind="gradle", replace=False):
         verdict = "pass" if rc == 0 else ("aborted" if rc in (124, 255) else "fail")
     except KeyboardInterrupt:
         verdict, rc = "aborted", 130
+    loadw.end()
+    watch.set_phase("report")                              # nothing said about quiet from here on
     if serial:
         devices.device_logs_save(serial)
     if verdict != "pass":
@@ -472,6 +590,8 @@ def do_gradle(proj_name, args, serial=None, kind="gradle", replace=False):
                      f"(up to date or from the build cache; "
                      + (f"{old_f} of them failed when they last ran)" if old_f else "they passed when they last ran)")
                      if old_tasks else ""))
+    if load := loadw.figures():
+        jobio.say(f"load: {load}")
     if jobio.HASHED["files"]:
         jobio.say(jobio.hashes_line())
     jobio.job_end(verdict, f"exit={rc} {time.time() - t0:.0f}s"

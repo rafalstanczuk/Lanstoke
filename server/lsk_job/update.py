@@ -37,8 +37,11 @@ class Off(jobio.Refuse):
 
 
 def git(*args, timeout=60):
+    # git fetches Lanstoke's own remote, a fixed command no CLIENT shapes: over ssh it may need this host's ssh agent
+    # (a key with a passphrase), the one variable of the session it gets beyond settings.env_base
+    agent = {"SSH_AUTH_SOCK": os.environ["SSH_AUTH_SOCK"]} if os.environ.get("SSH_AUTH_SOCK") else {}
     return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True, errors="replace", timeout=timeout,
-                          stdin=subprocess.DEVNULL, env=dict(settings.env_base, **GIT_ENV))
+                          stdin=subprocess.DEVNULL, env=dict(settings.env_base, **agent, **GIT_ENV))
 
 
 def gates_removed(rev):
@@ -74,7 +77,8 @@ def load_errors(rev):
             except SyntaxError as e:
                 bad.append(f"{f} line {e.lineno}: {e.msg}")
         elif f.endswith(".sh") or (first.startswith("#!") and ("bash" in first or first.endswith("/sh"))):
-            r = subprocess.run(["bash", "-n"], input=show.stdout, capture_output=True, text=True, timeout=30)
+            r = subprocess.run(["bash", "-n"], input=show.stdout, capture_output=True, text=True, timeout=30,
+                               env=settings.env_base)
             if r.returncode != 0:
                 bad.append(f"{f}: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'bash -n failed'}")
     return bad
@@ -91,6 +95,8 @@ def server_log(level, msg):
 
 
 def schedule_restart(old, new):
+    # the restart keeps lsk-server's own environment (its LSK_HOME, LSK_CONF, ANDROID_HOME): the server it starts
+    # again needs it. It runs Lanstoke's checked-out scripts only, no CLIENT's word or code (S-10)
     env = {k: v for k, v in os.environ.items() if k not in REQUEST_ENV}
     with open(settings.LOGS / "updates.log", "a") as log:
         subprocess.Popen(["bash", "-c", RESTART_SH, "lsk-update", str(RESTART_DELAY_S), str(settings.HERE / "lsk-server.sh"),
@@ -107,8 +113,12 @@ def update(a):
     with locks.Lock("update", wait_s=0):
         busy = jobs.running_ids()
         if busy:
-            raise jobio.Refuse(f"busy: {len(busy)} Lanstoke job(s) run on {settings.HOST} ({' '.join(sorted(busy)[:5])}); an "
-                               f"update may restart lsk-server: ask again when they have ended")
+            mine = sorted(busy if settings.PEER in ("local", "_system") else busy & jobs.running_ids(settings.PEER))
+            # another CLIENT's jobs: only counted (S-8)
+            raise jobio.Refuse(f"busy: {len(busy)} Lanstoke job(s) run on {settings.HOST} ("
+                               + "; ".join(([f"yours: {' '.join(mine[:5])}"] if mine else [])
+                                           + ([f"{len(busy) - len(mine)} of other CLIENTs"] if len(busy) > len(mine) else []))
+                               + "); an update may restart lsk-server: ask again when they have ended")
         if git("rev-parse", "--is-inside-work-tree").returncode != 0:
             raise jobio.Refuse(f"{REPO} on {settings.HOST} is not a git clone: its user updates it")
         dirty = git("status", "--porcelain", "--untracked-files=no").stdout.split("\n")

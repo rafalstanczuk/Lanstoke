@@ -5,7 +5,7 @@ import os
 import re
 from pathlib import Path
 
-from . import settings, jobio
+from . import settings, jobio, reach
 
 
 # ----------------------------------------------------------------- JDKs
@@ -27,14 +27,9 @@ def jdk_major(d):
 
 
 def mount_refusal(d):
-    """Why folder d must not be mounted into a CLIENT's box (it would show more than a JDK), or ''."""
-    d, home = Path(os.path.realpath(d)), Path(os.path.realpath(settings.HOME))
-    if home.is_relative_to(d):
-        return f"{d} holds {home}"
-    for secret in (home / ".ssh", Path(os.path.realpath(settings.LSK)), home / ".gnupg"):
-        if d.is_relative_to(secret) or secret.is_relative_to(d):
-            return f"{d} is or holds {secret}"
-    return ""
+    """Why folder d must not be mounted into a CLIENT's box (it would show more than a JDK), or '': reach.secret_in's
+    rule (by identity)."""
+    return reach.secret_in(d)[0]
 
 
 def java_home():

@@ -1,0 +1,103 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
+"""lsk-logcap: a log with a size, for a process that runs on after lsk-job has ended (a CLIENT's box, S-7).
+
+    lsk-logcap <log> <max-bytes> -- <argv...>
+
+Runs argv with its stdout and stderr on a pipe, and appends what comes through the pipe to <log>: its first part, then,
+past max-bytes, only its last part, kept in memory and written at the end, after a line that says how many bytes were
+dropped. What <log> already holds counts: one with no room left for a first part moves to <log>.1 at the start, one
+with room moves there just before a write would pass its first part (one older file kept), so <log> never passes
+max-bytes. lsk-logcap's own stdout and stderr follow <log> to the new file.
+
+Why a pipe: code in a box can reopen whatever its supervisor writes to through /proc/<pid>/fd/1. For a file that is
+the file itself, on this host, there to fill the disk; for a pipe it is only the pipe, which this process reads,
+outside the box and out of its sight. Ends once argv has ended and nothing holds the pipe open any more, with argv's
+exit code. SIGTERM and SIGINT are passed on to argv.
+"""
+import os
+import signal
+import subprocess
+import sys
+
+TAIL_MAX = 4 * 2**20        # the last part kept: at most this, and a quarter of max-bytes
+END_ROOM = 256              # the dropped line after the first part
+
+
+def write_all(fd, data):
+    while data:
+        data = data[os.write(fd, data):]
+
+
+def main(argv):
+    if len(argv) < 4 or argv[2] != "--" or not argv[1].isdigit():
+        print("usage: lsk-logcap <log> <max-bytes> -- <argv...>", file=sys.stderr)
+        return 2
+    path, cap, cmd = argv[0], max(4096, int(argv[1])), argv[3:]
+    tail_max = min(cap // 4, TAIL_MAX)
+    head_max = cap - tail_max - END_ROOM
+
+    def open_log():
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        os.dup2(fd, 1)                 # this process's own words (a traceback) go where the log is now
+        os.dup2(fd, 2)
+        return fd
+
+    def rotate():
+        try:
+            os.replace(path, path + ".1")
+        except OSError:
+            pass
+
+    try:
+        before = os.stat(path, follow_symlinks=False).st_size
+    except FileNotFoundError:
+        before = 0
+    if before >= head_max:
+        rotate()
+        before = 0
+    log = open_log()
+    r, w = os.pipe()
+    child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=w, stderr=w)
+    os.close(w)
+
+    def forward(signum, frame):
+        try:
+            child.send_signal(signum)
+        except OSError:
+            pass
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+    room, passed, moved, total, tail, last = head_max, 0, 0, 0, bytearray(), b"\n"
+    while chunk := os.read(r, 65536):
+        total += len(chunk)
+        if room > 0 and before and before + passed + min(len(chunk), room) > head_max:
+            rotate()                                     # earlier runs' lines and this run's so far go to .1
+            os.close(log)
+            log = open_log()
+            before, moved, passed, room = 0, moved + passed, 0, head_max
+        if room > 0:
+            part = chunk[:room]
+            write_all(log, part)
+            room, passed, last = room - len(part), passed + len(part), part[-1:]
+            chunk = chunk[len(part):]
+        if chunk:
+            tail += chunk
+            del tail[:max(0, len(tail) - tail_max)]
+    dropped = total - moved - passed - len(tail)
+    nl = tail.find(b"\n")
+    if dropped and 0 <= nl < len(tail) - 1:              # the last part from a line's start
+        dropped, tail = dropped + nl + 1, tail[nl + 1:]
+    if dropped:
+        write_all(log, (b"" if last == b"\n" else b"\n")
+                  + f"dropped: {dropped} bytes of this log here (it passed LSK_LOG_MAX_MB={cap / 2**20:g}): its first "
+                    f"{passed} and its last {len(tail)} bytes are kept\n".encode())
+    write_all(log, bytes(tail))
+    os.close(log)
+    rc = child.wait()
+    return rc if rc >= 0 else 128 - rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -3,6 +3,7 @@
 """The per-peer bubblewrap box (lsk-boxd): start, stop, run a command in it."""
 import json
 import os
+import re
 import signal
 import socket
 import stat
@@ -12,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import settings, jdk, jobio, locks
+from . import settings, jdk, jobio, locks, reach
 
 
 # ----------------------------------------------------------------- box (sandbox)
@@ -21,6 +22,14 @@ PROXY_URL = f"http://127.0.0.1:{PROXY_PORT}"
 # a box of its own network: the proxy for curl-like tools, the wrapper and JVMs that read it from the environment
 PROXY_ENV = {**{k: PROXY_URL for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")},
              **{k: "localhost,127.0.0.1" for k in ("no_proxy", "NO_PROXY")}}
+# the same proxy for a JVM, as system properties (Java ignores http(s)_proxy). Direct: loopback (adb's relay is there;
+# the JDK's own default list) and the box's own host name (box_run's --hostname), for a library that reads the property
+JVM_PROXY_PROPS = (("http.proxyHost", "127.0.0.1"), ("http.proxyPort", PROXY_PORT), ("https.proxyHost", "127.0.0.1"),
+                   ("https.proxyPort", PROXY_PORT), ("http.nonProxyHosts", "localhost|127.*|[::1]|lsk-box-*"))
+# a test JVM's (L-38): Robolectric's own downloader of its android-all jars also reads robolectric.dependency.proxy.*
+TEST_PROXY_PROPS = JVM_PROXY_PROPS + (("robolectric.dependency.proxy.host", "127.0.0.1"),
+                                      ("robolectric.dependency.proxy.port", PROXY_PORT))
+TEST_PROXY_INIT = "home/.gradle/init.d/lsk-test-proxy.gradle"          # under the box's folder: its Gradle home
 
 
 def net_own():
@@ -31,10 +40,41 @@ def net_own():
 
 def net_file(kind):
     """Lanstoke's notes on a box's network, out of the box's reach (it writes all of settings.BOX): 'mode' (own or
-    shared, written at its start) and 'hosts' (its /etc/hosts)."""
+    shared, written at its start), 'hosts' (its /etc/hosts) and 'idle' (its idle limit in seconds, M-11); and on its
+    use: 'used' (note_use; the end of its last command: note_end)."""
     d = settings.LSK / "boxnet"
     d.mkdir(mode=0o700, exist_ok=True)
     return d / f"{settings.PEER}.{kind}"
+
+
+def note_use():
+    """M-8: the box's last use, as box_run sends it a command: the job and its session's label (none: '')."""
+    jobio.write_record(net_file("used"), {"job": jobio.JOB_ID, "owner": settings.OWNER, "time": time.time()})
+
+
+def last_use():
+    """The box's last use (note_use), or None."""
+    return jobio.read_record(net_file("used"))
+
+
+def note_end():
+    """M-11: the end of a command box_run sent, beside the box's last use: lsk-boxd's idle time runs from there."""
+    jobio.write_record(net_file("used"), {**(last_use() or {}), "end": time.time()})
+
+
+def box_stops_in(now=None):
+    """M-11: 'stops-in=<n>m', the whole minutes (rounded up) to the idle exit of the caller's running box: the idle
+    limit it started with (LSK_BOX_IDLE_MIN then), from the end of its last command (lsk-boxd's own clock, which it
+    reads every 30 s); '' while a build of this CLIENT runs, or when that end is not known (a command sent since)."""
+    now = time.time() if now is None else now
+    u, num = last_use() or {}, lambda v: isinstance(v, (int, float))
+    if settings.PEER in locks.building_peers() or not num(u.get("end")) or (num(u.get("time")) and u["time"] > u["end"]):
+        return ""
+    try:
+        idle = int(net_file("idle").read_text().strip())
+    except (OSError, ValueError):
+        idle = int(settings.CONF["LSK_BOX_IDLE_MIN"]) * 60
+    return f"stops-in={max(0, int(-(-(u['end'] + idle - now) // 60)))}m"
 
 
 def box_net_mode():
@@ -62,9 +102,10 @@ def bind_private(srv, path):
 
 
 def write_box_props(own=None):
-    """The box's user-home gradle.properties: Lanstoke's own file, rewritten at every box start (and when
-    missing), so a box started after an update gets the new settings, the JDK list among them. In a box of
-    its own network, Gradle (and the wrapper's download) go through lsk-netd's proxy."""
+    """Lanstoke's own files in the box's Gradle home, rewritten at every box start (and when one is missing), so a
+    box started after an update gets the new settings, the JDK list among them: gradle.properties and the init
+    script test_proxy_init() writes. In a box of its own network, Gradle (and the wrapper's download) go through
+    lsk-netd's proxy, and so do the test JVMs it forks."""
     own = net_own() if own is None else own
     found = [p for _, p in jdk.jdks()]
     box_write("home/.gradle/gradle.properties", "# written by lsk-job at each box start; per-peer Gradle settings on this host\n"
@@ -72,10 +113,36 @@ def write_box_props(own=None):
                   f"org.gradle.workers.max={settings.CONF['LSK_GRADLE_WORKERS']}\n"
                   "org.gradle.caching=true\n"
                   + (f"org.gradle.java.installations.paths={','.join(found)}\n" if found else "")
-                  + ("".join(f"systemProp.{k}={v}\n" for k, v in (
-                      ("http.proxyHost", "127.0.0.1"), ("http.proxyPort", PROXY_PORT),
-                      ("https.proxyHost", "127.0.0.1"), ("https.proxyPort", PROXY_PORT),
-                      ("http.nonProxyHosts", "localhost|127.0.0.1"))) if own else ""))
+                  + ("".join(f"systemProp.{k}={v}\n" for k, v in JVM_PROXY_PROPS) if own else ""))
+    box_write(TEST_PROXY_INIT, test_proxy_init(own))
+
+
+def test_proxy_init(own):
+    """The box's Gradle init script (L-38). A JVM that Gradle forks for a Test task reads no gradle.properties, and
+    Java ignores http(s)_proxy in the environment: without it a test's own download (Robolectric fetching its
+    android-all jars) finds no network in a box of its own. With it, every Test task's JVM gets the box's proxy as
+    system properties, set by Lanstoke alone (a CLIENT's JAVA_TOOL_OPTIONS and the like stay refused in env=).
+    Literal values set while Gradle configures, nothing read when tasks run: configuration-cache safe. On Gradle 8.8
+    and later through gradle.lifecycle.beforeProject, which Isolated Projects allows (allprojects it does not), the
+    values written out in each branch so that its closure captures nothing; allprojects on older Gradle. Each
+    closure names what it is given (the project, the task) rather than resolving names through its delegate. Written in
+    both networks, so a box that changes back to this host's network keeps no proxy that nothing serves."""
+    head = ("// Written by lsk-job at each start of this box: Lanstoke's own file, rewritten then (see server/README.md,\n"
+            "// Network).\n")
+    if not own:
+        return head + "// This box runs on this host's network: nothing to set.\n"
+    props = ",\n".join(f"                '{k}': '{v}'" for k, v in TEST_PROXY_PROPS)
+    each = ("        p.tasks.withType(Test).configureEach { t ->\n"
+            "            t.systemProperties([\n" + props + "\n"
+            "            ])\n"
+            "        }\n")
+    return (head + "// In a box of its own network, the JVM of every Test task gets the box's proxy (lsk-netd, on 127.0.0.1:"
+            f"{PROXY_PORT}\n// here) as system properties, so a test's own downloads go through Lanstoke's filter.\n"
+            "if (org.gradle.util.GradleVersion.current() >= org.gradle.util.GradleVersion.version('8.8')) {\n"
+            "    gradle.lifecycle.beforeProject { p ->\n" + each + "    }\n"
+            "} else {\n"
+            "    allprojects { p ->\n" + each + "    }\n"
+            "}\n")
 
 
 def box_env_vars(serial=None):
@@ -90,9 +157,11 @@ def box_env_vars(serial=None):
 
 
 def box_env(serial=None, extra=None):
-    """The box's environment for one command; extra: the caller's env= words (checked by split_env)."""
-    if not os.path.lexists(settings.BOX / "home" / ".gradle" / "gradle.properties"):
-        write_box_props()
+    """The box's environment for one command; extra: the caller's env= words (checked by split_env). Lanstoke's files
+    in the box's Gradle home are written when one is missing (a box started before an update lacks the newer ones),
+    for the network of the box that runs now."""
+    if not all(os.path.lexists(settings.BOX / rel) for rel in ("home/.gradle/gradle.properties", TEST_PROXY_INIT)):
+        write_box_props(box_net_mode() == "own" if box_alive() else None)
     return {**(extra or {}), **box_env_vars(serial)}
 
 
@@ -153,11 +222,13 @@ def box_tmp():
     return settings.BOX_TMP
 
 
-def box_start():
+def box_start(no_queue=False):
+    """Start this peer's box unless it runs on the network wanted. no_queue (queue=no, L-22): another of this peer's
+    jobs starting it refuses at once."""
     want = "own" if net_own() else "shared"
     if box_alive() and box_net_mode() == want:
         return
-    with locks.Lock(f"box@{settings.PEER}", wait_s=60):     # two jobs of one peer may both find it stopped
+    with locks.Lock(f"box@{settings.PEER}", wait_s=60, no_queue=no_queue):     # two jobs of one peer may both find it stopped
         if box_alive() and box_net_mode() != want:
             had = "this host's network" if want == "own" else "a network of its own"
             # this job holds one Gradle slot itself: more of this peer's means another build runs in the box
@@ -173,7 +244,76 @@ def box_start():
             box_launch()
 
 
+BOX_GONE_WAIT_S = 10     # an earlier box's namespace, killed: the longest wait for it to end
+USERNS_OFF = ["--unshare-user", "--disable-userns"]
+USERNS_PROBED = []
+
+
+def userns_off():
+    """Whether this host's bwrap keeps a box from making user (and so PID) namespaces of its own (--disable-userns,
+    bubblewrap 0.8): probed once per lsk-job. Without it, code in the box can still nest namespaces; lanstoke_pidns
+    follows them anyway (S-6)."""
+    if not USERNS_PROBED:
+        try:
+            r = subprocess.run(["bwrap", *USERNS_OFF, "--ro-bind", "/", "/", "/bin/true"], capture_output=True,
+                               timeout=15, env={"PATH": "/usr/bin:/bin"})
+            USERNS_PROBED.append(r.returncode == 0)
+        except (OSError, subprocess.TimeoutExpired):
+            USERNS_PROBED.append(False)
+    return USERNS_PROBED[0]
+
+
+def end_unanswering_box():
+    """Before a box starts: the namespace recorded for this peer's box (S-6) must not run on beside the new one. A box
+    can remove its own box.sock (its folder is its to write): then no lsk-boxd answers, yet its processes run, and a
+    new record would leave them unrecorded, so they would count as this host's local use. Such a box is killed through
+    its namespace's first process (all of the namespace goes with it), and the new one starts once it is gone. One
+    that answers after all (busy) is kept: True, no new box then."""
+    rec = jobio.read_record(jobio.PIDNS / f"box-{settings.PEER}.json")
+    if not rec or not jobio.stamped(rec) or not jobio.rec_alive(rec):
+        return False
+    for _ in range(3):
+        if box_alive():
+            return True
+        time.sleep(2)
+    n, why = jobio.signal_recorded(rec, signal.SIGKILL)
+    gone = jobio.wait_gone(rec, BOX_GONE_WAIT_S)
+    settings.elog("BOX", f"box {settings.PEER}: its namespace ran with no lsk-boxd answering (box.sock gone): "
+                         + ("killed before a new start" if gone else f"not ended ({why or 'still there'}): no new box"))
+    if not gone:
+        raise jobio.Refuse(f"your earlier box on {settings.HOST} still runs without answering and could not be stopped; "
+                           f"ask {settings.HOST}'s user (errors.log, BOX)")
+    return False
+
+
+def box_view(own, tmp, hosts, jh):
+    """The box's view of this host (reach.view_of): /usr, /etc, /sys and /opt read-only, the SDK, its JDK and
+    Lanstoke's server folder read-only; its workspace, its folder and its /tmp writable; /home, /var/tmp private. Of
+    /run only the file /etc/resolv.conf names (resolved's own sockets stay out). In a network of its own: its own
+    /etc/hosts, no DNS."""
+    ops = [*reach.system_ops()]
+    for p in ("/sys", "/opt"):
+        if Path(p).exists():
+            ops.append(("ro", p, p))
+    if own:
+        ops.append(("ro", str(hosts), "/etc/hosts"))
+    ops += [("proc", None, "/proc"), ("devfs", None, "/dev"), ("rw", str(tmp), "/tmp"), ("tmpfs", None, "/var/tmp"),
+            ("tmpfs", None, "/home"), ("ro", str(settings.SDK), str(settings.SDK)),
+            # after --tmpfs /home (a sort by depth), so a JDK in a home folder shows through it, read-only, like the SDK
+            *([] if jh.startswith(jdk.BOX_RO) else [("ro", jh, jh)]),
+            ("ro", str(settings.HERE), str(settings.HERE)),
+            ("rw", str(settings.WS), str(settings.WS)), ("rw", str(settings.BOX), str(settings.BOX))]
+    ns = ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--hostname", f"lsk-box-{settings.PEER}",
+          *(USERNS_OFF if userns_off() else []),
+          # its parent is lsk-netd or lsk-logcap, which live as long as the box: killing their session ends it too
+          *(["--unshare-net"] if own else []), "--die-with-parent",
+          "--new-session", "--chdir", str(settings.WS)]
+    return reach.view_of(ops, ns, {"HOME": str(settings.BOX / "home")}, net=own, clearenv=False, sources=(settings.SDK,))
+
+
 def box_launch():
+    if end_unanswering_box():
+        return
     box_socket().unlink(missing_ok=True)
     jh = jdk.java_home()
     own = net_own()
@@ -181,43 +321,46 @@ def box_launch():
     tmp = box_tmp()
     hosts = net_file("hosts")                # in a network of its own: no DNS for the box's own name
     hosts.write_text(f"127.0.0.1 localhost lsk-box-{settings.PEER}\n::1 localhost ip6-localhost ip6-loopback\n")
-    # after --tmpfs /home, so a JDK in a home folder shows through it, read-only, like the SDK
-    jdk_bind = [] if jh.startswith(jdk.BOX_RO) else ["--ro-bind", jh, jh]
-    binds = []
-    for p in ("/usr", "/etc", "/sys", "/opt"):
-        if Path(p).exists():
-            binds += ["--ro-bind", p, p]
-    if Path("/run/systemd/resolve").exists():
-        binds += ["--ro-bind", "/run/systemd/resolve", "/run/systemd/resolve"]
-    if own:
-        binds += ["--ro-bind", str(hosts), "/etc/hosts"]
-    argv = ["bwrap", *binds,
-            "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
-            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-            "--proc", "/proc", "--dev", "/dev", "--bind", str(tmp), "/tmp", "--tmpfs", "/var/tmp",
-            "--tmpfs", "/home",
-            "--ro-bind", str(settings.SDK), str(settings.SDK), *jdk_bind,
-            "--ro-bind", str(settings.HERE), str(settings.HERE),
-            "--bind", str(settings.WS), str(settings.WS),
-            "--bind", str(settings.BOX), str(settings.BOX),
-            "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--hostname", f"lsk-box-{settings.PEER}",
-            *(["--unshare-net", "--die-with-parent"] if own else []),
-            "--new-session", "--chdir", str(settings.WS),
-            "--setenv", "HOME", str(settings.BOX / "home"),
+    view = box_view(own, tmp, hosts, jh)
+    idle_s = int(settings.CONF["LSK_BOX_IDLE_MIN"]) * 60
+    # S-10: nothing of the SERVER user's session or files shows in it (fail closed): audited in that very view
+    reach.audit(view, "your box")
+    argv = ["bwrap", *view["argv"],
             "/usr/bin/python3", "-I", str(settings.HERE / "lsk-boxd"), str(box_socket()),
-            str(int(settings.CONF["LSK_BOX_IDLE_MIN"]) * 60),
+            str(idle_s),
             # in a network of its own: Gradle's proxy port, and adb's (a test job bridges it to its AVD)
             *([f"--relay={PROXY_PORT}={settings.BOX / 'net.sock'}", f"--relay={ADB_PORT}={settings.BOX / 'adb.sock'}"]
               if own else [])]
     if own:       # lsk-netd: the box's only way out (public addresses), and the parent of its bwrap
         argv = ["/usr/bin/python3", "-I", str(settings.HERE / "lsk-netd"), str(settings.BOX / "net.sock"),
-                str(settings.LOGS / f"net-box-{settings.PEER}.log"), f"box {settings.PEER}", "--", *argv]
+                str(settings.LOGS / f"net-box-{settings.PEER}.log"), f"box {settings.PEER}",
+                "--log-max", str(jobio.log_max()), "--", *argv]
+    # S-7: the box writes its log only through a pipe that lsk-logcap reads outside it, at most LSK_LOG_MAX_MB. Given
+    # the log file itself as its stdout, lsk-boxd's /proc/<pid>/fd/1 let the box reopen that file and fill the disk
+    log_path = settings.LOGS / f"box-{settings.PEER}.log"
+    argv = ["/usr/bin/python3", "-I", str(settings.HERE / "lsk-logcap"), str(log_path), str(jobio.log_max()), "--", *argv]
     net_file("mode").write_text("own" if own else "shared")
-    log = open(settings.LOGS / f"box-{settings.PEER}.log", "a")
-    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                     start_new_session=True, env={"PATH": "/usr/bin:/bin"})
+    net_file("idle").write_text(f"{idle_s}\n")      # M-11: the idle limit it runs with, for its stops-in= (box_stops_in)
+    log = open(log_path, "a")                  # lsk-logcap's own words (its usage); none of the box's
+    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         start_new_session=True, env=view["popen_env"])
+    started = jobio.proc_stamp(p.pid)
+    log.close()
     for _ in range(100):
         if box_alive():
+            # its PID namespace (bwrap's child, the box's first process): what runs there is Lanstoke's, never this
+            # host's local use, whatever it is called (S-6). Never a box without that record: stopped (its session,
+            # then bwrap's --die-with-parent), refused
+            if not jobio.record_pidns(f"box-{settings.PEER}", p.pid):
+                jobio.signal_recorded(started, signal.SIGKILL, group=True)
+                try:
+                    p.wait(timeout=BOX_GONE_WAIT_S)
+                except subprocess.TimeoutExpired:
+                    pass
+                settings.elog("BOX", f"box {settings.PEER}: its PID namespace could not be recorded "
+                                     f"(/proc/{p.pid} and its children): stopped it")
+                raise jobio.Refuse(f"sandbox started, but {settings.HOST} could not record its PID namespace, so it "
+                                   f"was stopped; see errors.log (BOX) on {settings.HOST}")
             jobio.say(f"box for {settings.PEER} started (sandbox; the Gradle daemon stays warm in it)"
                       + ("; network of its own: public addresses only, through Lanstoke's filter" if own else ""))
             return
@@ -227,25 +370,28 @@ def box_launch():
 
 NET_PROBE = ("import socket\ns = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen()\n"
              "socket.create_connection(s.getsockname(), timeout=2).close(); print('lo ok')")
-# an AVD's own network (S-3) needs more: a user namespace whose CAP_NET_BIND_SERVICE lets lsk-emud take DNS on
-# 127.0.0.53:53, /dev/kvm read-write through --dev-bind, and no USB devices (an empty /dev/bus)
+# an AVD's own network (S-3) needs more: a namespace set up from outside (reach.view_run) so lsk-emud takes DNS on
+# 127.0.0.53:53 with no capability, and /dev/kvm read-write; its view (reach.avd_view, S-10) has no USB devices and no
+# host socket
 AVD_PROBE = ("import os, socket\n"
              "u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(('127.0.0.53', 53))\n"
-             "assert not os.listdir('/dev/bus'), 'USB devices visible'\n"
+             "assert not os.path.exists('/dev/bus'), 'USB devices visible'\n"
              "os.close(os.open('/dev/kvm', os.O_RDWR))\n"
              "print('avd ok')")
-AVD_NS = ["--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--tmpfs", "/dev/bus", "--proc", "/proc",
-          "--unshare-user", "--unshare-pid", "--unshare-net", "--cap-add", "CAP_NET_BIND_SERVICE", "--die-with-parent"]
 
 
-def _probe(argv, want):
+def _probe(argv, want, view=None):
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=15, env={"PATH": "/usr/bin:/bin"})
+        if view:
+            rc, out, err = reach.view_run(view, argv, timeout=15, env={"PATH": "/usr/bin:/bin"})
+        else:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=15, env={"PATH": "/usr/bin:/bin"})
+            rc, out, err = r.returncode, r.stdout, r.stderr
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"no ({type(e).__name__})"
-    if r.returncode == 0 and r.stdout.strip() == want:
+    if rc == 0 and out.strip() == want:
         return "yes"
-    why = (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1][:160]
+    why = (err.strip().splitlines() or [f"exit {rc}"])[-1][:160]
     return f"no ({why})"
 
 
@@ -258,18 +404,80 @@ def net_isolation_probe():
     box_ns = _probe(["bwrap", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
                      "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--unshare-net",
                      "/usr/bin/python3", "-I", "-c", NET_PROBE], "lo ok")
-    avd_ns = (_probe(["bwrap", *AVD_NS, "/usr/bin/python3", "-I", "-c", AVD_PROBE], "avd ok")
-              if Path("/dev/kvm").exists() else "no (no /dev/kvm)")
-    return f"box {box_ns}, AVD {avd_ns} (DNS port, /dev/kvm, no USB)"
+    avd_got = (_probe(["/usr/bin/python3", "-I", "-c", AVD_PROBE], "avd ok", view=reach.avd_view())
+               if Path("/dev/kvm").exists() else "no (no /dev/kvm)")
+    return f"box {box_ns}, AVD {avd_got} (DNS port, /dev/kvm, no USB)"
+
+
+# What a box's adb may ask its AVD's own adb server through the bridge: adb's requests are 4 hex digits of length,
+# then the service (adb's SERVICES.TXT). Host requests below; everything else is refused, the server's own
+# (kill, connect, pair, emulator), and every forward and reverse above all: their socket specs name paths on this
+# host (localfilesystem:, localabstract:, ...) that the AVD's adb server would connect to or listen on.
+ADB_SERIAL = r"(?:emulator-[0-9]{1,5})"            # the AVD's own adb server knows no other device
+ADB_INFO = (r"(?:version|features|host-features|devices|devices-l|track-devices|track-devices-l"
+            r"|track-devices-proto-(?:binary|text)|get-state|get-serialno|get-devpath|server-status"
+            r"|mdns:check|mdns:services|list-forward|killforward-all|killforward:[^;]{1,200}"
+            r"|wait-for-(?:any|usb|local)-(?:device|recovery|rescue|sideload|bootloader|disconnect|any))")
+ADB_HOST_OK = re.compile(rf"host(?:-serial:{ADB_SERIAL}|-transport-id:[0-9]{{1,20}}|-usb|-local)?:{ADB_INFO}")
+# a switch to the device: the requests after it go to the device (adbd), and stay in this protocol until one is taken
+ADB_SWITCH = re.compile(rf"host:(?:transport:{ADB_SERIAL}|transport-id:[0-9]{{1,20}}|transport-(?:any|usb|local)"
+                        rf"|tport:(?:serial:{ADB_SERIAL}|transport-id:[0-9]{{1,20}}|any|usb|local))")
+# on the device, after a switch: shell (v1, v2), exec, sync (push, pull), abb (install), the frame buffer (screencap
+# through ddmlib), app and JDWP tracking, and a reverse's list or removal, never a new one
+ADB_DEVICE_OK = re.compile(r"(?:shell(?:,[^:]{0,200})?|exec|abb|abb_exec):.*|sync:|framebuffer:|track-jdwp|track-app"
+                           r"|jdwp:[0-9]{1,10}|reverse:list-forward|reverse:killforward-all|reverse:killforward:[^;]{1,200}",
+                           re.S)
+ADB_REQ_MAX = 64 * 1024
+ADB_REFUSED_MAX = 20        # refused requests kept per job, to say at its end and in errors.log
+ADB_CONNS_MAX = 32          # connections through one bridge at once; more get adb's FAIL (a box cannot pile up threads)
+
+
+def adb_verdict(service, switched):
+    """'switch', 'pass', or None (refused) for one adb request from a box."""
+    if ADB_SWITCH.fullmatch(service):
+        return "switch"
+    if ADB_HOST_OK.fullmatch(service) or (switched and ADB_DEVICE_OK.fullmatch(service)):
+        return "pass"
+    return None
+
+
+def _recv_exact(s, n):
+    data = b""
+    while len(data) < n:
+        got = s.recv(n - len(data))
+        if not got:
+            return None
+        data += got
+    return data
+
+
+def _adb_fail(conn, text):
+    """adb's FAIL with a reason, then the end of this side; what the client still sends is read and dropped for a
+    moment, so closing does not reset the connection before the client has read the reason."""
+    msg = text.encode()[:4000]
+    try:
+        conn.sendall(b"FAIL" + f"{len(msg):04x}".encode() + msg)
+        conn.shutdown(socket.SHUT_WR)
+        conn.settimeout(1)
+        for _ in range(16):
+            if not conn.recv(4096):
+                break
+    except OSError:
+        pass
 
 
 class AdbBridge:
     """For one test job: the box's 127.0.0.1:5037 (lsk-boxd relays it to <box>/adb.sock) reaches this AVD's own
     adb server (S-3), which knows only that AVD, and only while the job runs. Without it, adb in a box of its own
-    network finds no server at all."""
+    network finds no server at all. Each connection's requests are read here, one at a time, and only those adb_verdict
+    lets pass reach the server, rebuilt from what was parsed; once one is handed to the device or answered, the rest
+    of the connection is relayed as it comes. A refused one gets adb's FAIL and is said at the job's end (S-10).
+    connect: returns a new connection to the AVD's own adb server (emu.own_connect: the socket lsk-netd made, checked,
+    never a path the AVD's view could change). At most ADB_CONNS_MAX connections at once."""
 
-    def __init__(self, target):
-        self.target, self.path, self.srv = target, settings.BOX / "adb.sock", None
+    def __init__(self, connect):
+        self.connect, self.path, self.srv, self.refused = connect, settings.BOX / "adb.sock", None, []
+        self.slots = threading.BoundedSemaphore(ADB_CONNS_MAX)
 
     def __enter__(self):
         self.path.unlink(missing_ok=True)
@@ -285,14 +493,69 @@ class AdbBridge:
                 conn, _ = self.srv.accept()
             except OSError:
                 return
-            up = socket.socket(socket.AF_UNIX)
-            try:
-                up.connect(self.target)
-            except OSError:
+            if not self.slots.acquire(blocking=False):
+                msg = f"Lanstoke: more than {ADB_CONNS_MAX} adb connections at once from a box".encode()
+                try:                                     # never waits here: the accepting thread stays free
+                    conn.setblocking(False)
+                    conn.send(b"FAIL" + f"{len(msg):04x}".encode() + msg)
+                except OSError:
+                    pass
                 conn.close()
-                up.close()
                 continue
-            threading.Thread(target=_bridge, args=(conn, up), daemon=True).start()
+            threading.Thread(target=self._one, args=(conn,), daemon=True).start()
+
+    def _one(self, conn):
+        try:
+            self._relay(conn)
+        finally:
+            self.slots.release()
+
+    def _relay(self, conn):
+        up = None
+        try:
+            switched = False
+            while True:
+                head = _recv_exact(conn, 4)
+                if head is None:
+                    return
+                body = _recv_exact(conn, int(head, 16)) if re.fullmatch(rb"[0-9a-fA-F]{4}", head) \
+                    and 0 < int(head, 16) <= ADB_REQ_MAX else None
+                # latin-1: one character per byte, so a pattern sees every byte (abb's arguments are split by NULs)
+                service = body.decode("latin-1") if body is not None else ""
+                verdict = adb_verdict(service, switched) if body is not None else None
+                if verdict is None:
+                    shown = "".join(c if c.isprintable() else "?" for c in (service or repr(head)))[:120]
+                    if len(self.refused) < ADB_REFUSED_MAX:
+                        self.refused.append(shown)
+                    _adb_fail(conn, f"Lanstoke: '{shown}' is not offered to a box's adb (only devices, shell, exec, "
+                                    f"sync, install and the like; no forward, reverse or server command)")
+                    return
+                if up is None:
+                    up = self.connect()
+                    # no timeout once connected, whatever the connect used (emu.own_connect's): adb keeps connections
+                    # quiet for long (track-devices, am instrument -w while a test prints nothing, install waiting on
+                    # the package manager, wait-for-device), and a timeout would cut them
+                    up.settimeout(None)
+                up.sendall(f"{len(body):04x}".encode() + body)
+                if verdict != "switch":
+                    break
+                status = _recv_exact(up, 4)
+                if status is None:
+                    return
+                if status == b"OKAY" and service.startswith("host:tport:"):
+                    status += _recv_exact(up, 8) or b""
+                conn.sendall(status)
+                if not status.startswith(b"OKAY"):
+                    break                                # FAIL: its reason follows, as it comes
+                switched = True
+            _bridge(conn, up)
+            conn = up = None
+        except OSError:
+            pass
+        finally:
+            for s in (conn, up):
+                if s is not None:
+                    s.close()
 
     def __exit__(self, *exc):
         try:
@@ -300,6 +563,11 @@ class AdbBridge:
         except OSError:
             pass
         self.path.unlink(missing_ok=True)
+        if self.refused:
+            text = "; ".join(dict.fromkeys(self.refused))
+            jobio.say(f"adb: refused in the box ({len(self.refused)}{'+' if len(self.refused) >= ADB_REFUSED_MAX else ''}"
+                      f"): {text} (forward, reverse and the adb server's own commands are not offered)")
+            settings.elog("ADB", f"a box's adb asked for what the bridge does not offer: {text}")
 
 
 def _pump(src, dst):
@@ -344,13 +612,29 @@ def _alarm(signum, frame):
     raise BoxTimeout
 
 
+RUN_SID = [0]          # the session of the command box_run runs now without the sandbox (0: none)
+
+
+def run_procs():
+    """What a build runs now, for the job's watcher: without the sandbox, the command's session; in the box, all of
+    the box's processes (this CLIENT's other builds and its warm Gradle daemon too: their moves count as this one's),
+    from the box's PID namespace record; [] when neither can be found."""
+    if RUN_SID[0]:
+        return [("session", RUN_SID[0])]
+    d = jobio.read_record(jobio.PIDNS / f"box-{settings.PEER}.json")
+    return [("tree", d["pid"], d["ticks"])] if d and jobio.stamped(d) and jobio.rec_alive(d) else []
+
+
 def box_run(argv, cwd, env, timeout_s):
     """Run argv inside the peer's box; stream output; return exit code (124 = timeout).
     On a cancel or the timeout the command is stopped and waited for (bounded) before this returns,
     so the gradle lock is never free while the command still runs."""
     if settings.CONF["LSK_SANDBOX"] != "1":           # the owner turned the sandbox off
+        write_box_props(False)                        # this host's network: no proxy left from a box of its own
         p = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              start_new_session=True)
+        rec = jobio.proc_stamp(p.pid)                # its group is signalled through pidfds, by start time (S-5)
+        RUN_SID[0] = p.pid
         expired = threading.Event()
 
         def expire():                       # a command that prints nothing is stopped at its deadline too
@@ -359,10 +643,7 @@ def box_run(argv, cwd, env, timeout_s):
                 time.sleep(delay)
                 if p.poll() is not None:
                     return
-                try:
-                    os.killpg(p.pid, sig)
-                except OSError:
-                    return
+                jobio.signal_recorded(rec, sig, group=True)
         timer = threading.Timer(timeout_s, expire)
         timer.daemon = True
         timer.start()
@@ -373,17 +654,16 @@ def box_run(argv, cwd, env, timeout_s):
             return 124 if expired.is_set() else rc
         finally:
             timer.cancel()
+            RUN_SID[0] = 0
             if p.poll() is None:
-                os.killpg(p.pid, signal.SIGTERM)
+                jobio.signal_recorded(rec, signal.SIGTERM, group=True)
                 try:
                     p.wait(timeout=STOP_WAIT_S)
                 except (subprocess.TimeoutExpired, KeyboardInterrupt):
                     pass
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                jobio.signal_recorded(rec, signal.SIGKILL, group=True)
     box_start()
+    note_use()
     if box_net_mode() == "own":      # the box that runs it: one that could not restart keeps this host's network
         env = {**env, **PROXY_ENV}
     s = socket.socket(socket.AF_UNIX)
@@ -445,3 +725,7 @@ def box_run(argv, cwd, env, timeout_s):
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old_alarm)
         s.close()
+        try:
+            note_end()                         # M-11: the box's idle time runs from here
+        except OSError:
+            pass

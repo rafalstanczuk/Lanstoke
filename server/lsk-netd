@@ -4,7 +4,9 @@
 """lsk-netd: the only network a peer's box (S-1) or AVD (S-3) gets. Started by lsk-job, OUTSIDE their network
 namespace, as the parent of the bwrap that makes it:
 
-    lsk-netd <sock> <log> <who> [--dns <dns-sock>] -- <argv...>
+    lsk-netd <sock> <log> <who> [--dns <dns-sock>] [--log-max <bytes>] [--listen <fd>=<path>]... [--seal <dir>]
+             [--setup-ns [--lo6]] -- <argv...>
+    lsk-netd --ns-setup-in <pid> <net-namespace inode> [--lo6]
 
 It serves an HTTP proxy on the UNIX socket <sock>, never on TCP: CONNECT host:port, and plain-HTTP requests
 with an absolute URI. Names are resolved here, and only global addresses are used: this host's loopback (its
@@ -13,17 +15,44 @@ address was asked for; the connection goes to the address checked, so a name can
 Every target goes to <log> with <who>. Inside the namespace a relay (lsk-boxd, lsk-emud) turns a 127.0.0.1
 port into <sock>. With --dns, DNS queries arriving on <dns-sock> (a stream: 2-byte length, the query) are
 passed to this host's resolver (its /etc/resolv.conf) and answered the same way; an answer may name any
-address, but a connection still goes only where the proxy allows.
+address, but a connection still goes only where the proxy allows. What a box asks for shapes <log>, so it has a size
+(S-7, --log-max, LSK_LOG_MAX_MB): past its first part only its last lines are kept, written when the network goes down
+after a line that says how many bytes were dropped. What earlier runs left in <log> counts: before a line would pass the
+first part, such a <log> moves to <log>.1 (one older file kept). A malformed request is logged once per kind and
+LOG_EVERY_S, like the others.
 
 <argv> runs as this process's child: lsk-netd forwards TERM and INT to it, lives exactly as long as it, and
 exits with its exit code (bwrap --die-with-parent ends the child if this process is killed).
+
+For an AVD (S-10): each --listen binds a listening UNIX socket at <path> (mode 0600) and passes it to <argv> as file
+descriptor <fd> (lsk-emud's adb server takes it with adb's -L acceptfd:<fd>, its control socket the same way); --seal
+then makes <dir>, the run folder they and <sock> are in, read-only (0500), once every socket is there. lsk-job binds
+that folder read-only into the AVD's view: nothing in the view can replace a socket there, and no adb client can ever
+start a server of its own on those paths. This process keeps its own copy of each listening socket for as long as
+the AVD runs, so a connection to them waits for an answer and is never refused while it does, whatever ends inside.
+
+With --setup-ns (an AVD, whose <argv> is bwrap): nothing in the AVD's view holds any capability, so its network
+namespace is set up from here, before anything runs in it. bwrap waits on --block-fd; its --info-fd names the
+namespace's first process; a process of this user (--ns-setup-in, single-threaded) enters that network namespace through
+the user namespace that owns it (this user's, made by bwrap: it has every capability there, none here) and sets
+ip_unprivileged_port_start=53 (lsk-emud's DNS on 127.0.0.53:53, no CAP_NET_BIND_SERVICE). With --lo6 too (lsk-job
+passes it only with LSK_AVD_MOBILE_DATA=on) it gives lo fd00::1/128, an address that is not loopback, so glibc's
+AI_ADDRCONFIG lets the emulator's modem open ::1; without it the modem does not connect and the guest has no mobile
+data. Never by default: with that address the emulator's proxy carried nothing but port 80 for an older image (seen
+on an API 30 one: its HTTPS failed at once, Android never validated a network, Wi-Fi too). Then bwrap goes on.
+Without IPv6 the address is left out and said; the port must be set, or the chain is ended before it runs.
 """
+import collections
+import contextlib
+import fcntl
 import ipaddress
+import json
 import os
 import signal
 import socket
 import struct
 import subprocess
+import select
 import sys
 import threading
 import time
@@ -34,23 +63,81 @@ CONNECT_WAIT_S = 20
 MAX_CONNS = 256
 
 LOG_EVERY_S = 600          # one line per verdict and target in this time: an AVD's own chatter is steady
+LOGGED_MAX = 4096          # targets remembered for LOG_EVERY_S; past that the memory starts over (a box's own choice)
+TAIL_MAX = 4 * 2**20       # past the cap, the last lines kept: at most this, and a quarter of it
 
 log_lock = threading.Lock()
 logged = {}
+cut = {"max": 64 * 2**20, "written": 0, "dropped": 0, "tail": collections.deque(), "tail_bytes": 0, "on": False,
+       "before": 0}             # before: what <log> held from earlier runs when this one began
 slots = threading.BoundedSemaphore(MAX_CONNS)
 
 
-def log(path, who, msg, key=None):
+def write_log(path, text):
+    try:
+        with open(path, "a") as f:
+            f.write(text)
+    except OSError:
+        pass
+
+
+def rotate(path):
+    """<log> moves to <log>.1 (one older file kept): what this run writes next starts a new one, with a first part
+    of its own."""
+    try:
+        os.replace(path, path + ".1")
+    except OSError:
+        pass
+    cut["before"] = cut["written"] = 0
+
+
+def begin(path):
+    """At the start of a run: what <log> holds counts against --log-max; one with no room left for a first part moves
+    to <log>.1 at once."""
+    try:
+        cut["before"] = os.stat(path, follow_symlinks=False).st_size
+    except OSError:
+        cut["before"] = 0
+    if cut["before"] >= cut["max"] - min(cut["max"] // 4, TAIL_MAX):
+        rotate(path)
+
+
+def log(path, who, msg, key=None, last=False):
+    """One line in <log>: once per key and LOG_EVERY_S. <log> never passes --log-max: what earlier runs left in it
+    counts, and once a line would pass its first part, a <log> that holds earlier runs moves to <log>.1 first. Past
+    this run's first part, only the last lines are kept, in memory, until the line marked last (network down) writes
+    how many bytes were dropped, then them."""
     with log_lock:
         if key is not None:
             if time.time() - logged.get(key, 0) < LOG_EVERY_S:
                 return
+            if len(logged) >= LOGGED_MAX:
+                logged.clear()
             logged[key] = time.time()
-        try:
-            with open(path, "a") as f:
-                f.write(f"{time.strftime('%F %T')} {who} {msg}\n")
-        except OSError:
-            pass
+        line = f"{time.strftime('%F %T')} {who} {msg}\n"
+        tail_max = min(cut["max"] // 4, TAIL_MAX)
+        if last and cut["on"]:
+            write_log(path, f"{time.strftime('%F %T')} {who} dropped: {cut['dropped']} bytes of this log here (it passed "
+                            f"LSK_LOG_MAX_MB={cut['max'] / 2**20:g}): its first {cut['written']} bytes and its last lines "
+                            f"are kept\n" + "".join(cut["tail"]) + line)
+            return
+        if not cut["on"] and cut["before"] and cut["before"] + cut["written"] + len(line) > cut["max"] - tail_max:
+            rotate(path)
+        if not last and (cut["on"] or cut["written"] + len(line) > cut["max"] - tail_max):
+            if not cut["on"]:
+                cut["on"] = True
+                write_log(path, f"{time.strftime('%F %T')} {who} dropped: this log passed LSK_LOG_MAX_MB="
+                                f"{cut['max'] / 2**20:g}: from here only its last lines are kept, written when the network "
+                                f"goes down\n")
+            cut["tail"].append(line)
+            cut["tail_bytes"] += len(line)
+            while cut["tail_bytes"] > tail_max:
+                old = cut["tail"].popleft()
+                cut["tail_bytes"] -= len(old)
+                cut["dropped"] += len(old)
+            return
+        write_log(path, line)
+        cut["written"] += len(line)
 
 
 def usable(ip):
@@ -146,7 +233,7 @@ def handle(conn, logpath, who):
             method, target, version = lines[0].split(" ", 2)
             host, port = split_target(method.upper(), target)
         except ValueError as e:
-            log(logpath, who, f"REFUSED {lines[0][:200]!r}: {e}")
+            log(logpath, who, f"REFUSED {lines[0][:200]!r}: {e}", key=("M", str(e)[:80]))
             answer(conn, 400, "Bad Request")
             return
         hp = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
@@ -281,35 +368,304 @@ def serve(srv, logpath, who):
         threading.Thread(target=handle, args=(conn, logpath, who), daemon=True).start()
 
 
+def pass_listening(fd, path):
+    """A listening UNIX socket at path, as file descriptor fd, inheritable: the child gets it (S-10)."""
+    try:
+        os.fstat(fd)
+        raise SystemExit(f"lsk-netd: --listen {fd}: that file descriptor is already open here")
+    except OSError:
+        pass
+    s = listen(path)
+    if s.fileno() == fd:            # the socket got that very number: dup2 would change nothing, and close would end it
+        s.detach()
+    else:
+        os.dup2(s.fileno(), fd)
+        s.close()
+    os.set_inheritable(fd, True)
+    return fd
+
+
+def seal(d):
+    """d read-only (0500), changed through a descriptor of d itself, never through a link put at its path."""
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fchmod(fd, 0o500)
+    finally:
+        os.close(fd)
+
+
+LO6 = "fd00::1"                  # on lo of an AVD's namespace with --lo6 only: not loopback, so AI_ADDRCONFIG sees
+                                 # IPv6 (the modem); it breaks an older image's HTTPS through the proxy (see --setup-ns)
+PORT_FROM = 53                   # ip_unprivileged_port_start there: lsk-emud's DNS on 127.0.0.53:53, no capability
+NS_GET_USERNS = 0xB701           # ioctl on a namespace's fd: the user namespace that owns it, as a new fd (_IO(0xb7, 1))
+NS_WAIT_S = 30
+
+
+def add_lo6():
+    """LO6/128 on lo of this process's network namespace, over rtnetlink (RTM_NEWADDR, NODAD and permanent)."""
+    s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+    with s:
+        s.bind((0, 0))
+        addr = socket.inet_pton(socket.AF_INET6, LO6)
+        body = (struct.pack("=BBBBI", socket.AF_INET6, 128, 0x02 | 0x80, 0, socket.if_nametoindex("lo"))
+                + struct.pack("=HH", 4 + len(addr), 1) + addr)                      # IFA_ADDRESS
+        s.send(struct.pack("=IHHII", 16 + len(body), 20, 0x1 | 0x4 | 0x400 | 0x200, 1, 0) + body)
+        r = s.recv(4096)
+        typ, err = struct.unpack("=H", r[4:6])[0], struct.unpack("=i", r[16:20])[0]
+        if typ != 2 or err:
+            raise OSError(-err, os.strerror(-err) if err else f"netlink answered type {typ}")
+
+
+def ns_setup_in(pid, ino, lo6=False):
+    """--ns-setup-in: the network namespace of pid, which must be the one bwrap named (its inode) and not this
+    process's own, set up from outside (see --setup-ns): port 53 unprivileged, LO6 on lo only with lo6 (--lo6). Exit
+    0, or 1 with the reason on stderr."""
+    own = os.stat("/proc/self/ns/net")
+    n = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY | os.O_CLOEXEC)
+    st = os.fstat(n)
+    if st.st_ino != ino or (st.st_dev, st.st_ino) == (own.st_dev, own.st_ino):
+        print("lsk-netd: that is not the network namespace bwrap made", file=sys.stderr)
+        return 1
+    u = fcntl.ioctl(n, NS_GET_USERNS)
+    os.setns(u, os.CLONE_NEWUSER)
+    os.setns(n, os.CLONE_NEWNET)
+    note = ""
+    try:
+        if lo6:
+            add_lo6()
+    except OSError as e:
+        note = f"no {LO6} on lo ({e.strerror or e}): the AVD has no modem (no mobile data)"
+    with open("/proc/sys/net/ipv4/ip_unprivileged_port_start", "w") as f:
+        f.write(str(PORT_FROM))
+    print(note or (f"{LO6}/128 on lo, " if lo6 else "") + f"ports from {PORT_FROM} unprivileged")
+    return 0
+
+
+# The chain lsk-netd started: its bwrap, and whether its sandbox runs (TERM and INT are then passed on to bwrap)
+RUN = {"child": None, "live": False, "stop": 0, "hold": False, "pending": 0}
+
+
+class Stopped(BaseException):
+    """TERM or INT before the sandbox was released: start_set_up ends what it started, main exits; nothing ran."""
+
+
+def on_signal(signum, frame):
+    """TERM and INT, from before anything starts: held back while a process is started or released (signals_held),
+    passed on to bwrap once its sandbox runs, else the start is ended (Stopped), once."""
+    if RUN["hold"]:
+        RUN["pending"] = signum
+    elif RUN["live"]:
+        try:
+            RUN["child"].send_signal(signum)
+        except OSError:
+            pass
+    elif not RUN["stop"]:
+        RUN["stop"] = signum
+        raise Stopped(signum)
+
+
+@contextlib.contextmanager
+def signals_held():
+    """No TERM or INT acts between starting (or releasing) bwrap and noting it in RUN: one that came is acted on after."""
+    RUN["hold"], RUN["pending"] = True, 0
+    try:
+        yield
+    finally:
+        RUN["hold"] = False
+        if RUN["pending"]:
+            on_signal(RUN["pending"], None)
+
+
+def parent_of(pid):
+    with open(f"/proc/{pid}/stat", "rb") as f:
+        return int(f.read().rsplit(b")", 1)[1].split()[1])
+
+
+def first_pidfd(p, pid):
+    """A pidfd of the first process of bwrap's (Popen p) sandbox, pid from its --info-fd, opened while its parent is
+    p; else None. Signalled through it, it is that very process even once bwrap is gone (it is then reparented) or
+    the pid is reused."""
+    fd = os.pidfd_open(pid)
+    try:
+        if parent_of(pid) == p.pid:
+            return fd
+    except (OSError, ValueError, IndexError):
+        pass
+    os.close(fd)
+    return None
+
+
+def end_blocked(p, pfd=None):
+    """End a bwrap (Popen p) whose sandbox still waits on --block-fd: first its sandbox's first process, through pfd
+    (first_pidfd's) or, before bwrap named it, as a child of p (through a pidfd, while its parent is p), then bwrap
+    itself. Killing bwrap alone leaves that process waiting (--die-with-parent is not set yet), and at the block fd's
+    end of file it would go on."""
+    if pfd is not None:
+        try:
+            signal.pidfd_send_signal(pfd, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        pids = [int(x) for x in open(f"/proc/{p.pid}/task/{p.pid}/children").read().split()]
+    except (OSError, ValueError):
+        pids = []
+    for pid in pids:
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            continue
+        try:
+            if parent_of(pid) == p.pid:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except (OSError, ValueError, IndexError):
+            pass
+        finally:
+            os.close(fd)
+    try:
+        p.kill()
+    except OSError:
+        pass
+
+
+def ns_setup_argv(pid, ino):
+    """What sets up the network namespace bwrap made (its first process pid, the namespace's inode), from outside."""
+    return ["/usr/bin/python3", "-I", os.path.abspath(__file__), "--ns-setup-in", str(int(pid)), str(int(ino))]
+
+
+def start_set_up(cmd, pass_fds, lo6=False):
+    """Popen bwrap (cmd) blocked until its network namespace is set up by --ns-setup-in (with --lo6 when lo6).
+    (child, what the setup said);
+    child None when it was not set up (then it was ended before anything ran in it). A stop meanwhile (Stopped, any
+    exception) ends it the same way before it goes on. What this cannot cover (a SIGKILL of lsk-netd here) may leave a
+    sandbox that goes on in a namespace not set up (bwrap, --die-with-parent, dies with lsk-netd; its sandbox, out of
+    its block, ends with it or not, as the scheduler has it): lsk-emud then starts nothing (port 53 stays privileged)."""
+    info_r, info_w = os.pipe()
+    block_r, block_w = os.pipe()
+    child = pfd = None
+    try:
+        with signals_held():
+            child = RUN["child"] = subprocess.Popen([cmd[0], "--info-fd", str(info_w), "--block-fd", str(block_r),
+                                                     *cmd[1:]], pass_fds=(*pass_fds, info_w, block_r))
+        fd, info_w = info_w, None    # bwrap's ends of the pipes: closed here, or (a stop before) in finally
+        os.close(fd)
+        fd, block_r = block_r, None
+        os.close(fd)
+        said, info, t0 = "", b"", time.time()
+        while not info.rstrip().endswith(b"}") and time.time() - t0 < NS_WAIT_S:
+            if select.select([info_r], [], [], 1)[0]:
+                got = os.read(info_r, 4096)
+                if not got:
+                    break
+                info += got
+        try:
+            d = json.loads(info)
+            first = int(d["child-pid"])
+            pfd = first_pidfd(child, first)
+            if pfd is None:
+                said, ok = f"bwrap's first process ({first}) is not its own", False
+            else:
+                r = subprocess.run([*ns_setup_argv(first, int(d["net-namespace"])), *(["--lo6"] if lo6 else [])],
+                                   capture_output=True, text=True, timeout=NS_WAIT_S)
+                said = (r.stdout.strip() or r.stderr.strip() or f"exit {r.returncode}").splitlines()[-1]
+                ok = r.returncode == 0
+        except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as e:
+            said, ok = f"bwrap named no namespace ({type(e).__name__})", False
+        if ok:
+            with signals_held():
+                os.write(block_w, b"1")
+                RUN["live"] = True
+            return child, said
+        end_blocked(child, pfd)      # before block_w closes: at its end of file bwrap would go on
+        child.wait()
+        return None, said
+    except BaseException:
+        if child is not None and not RUN["live"]:
+            end_blocked(child, pfd)
+            child.wait()
+        raise
+    finally:
+        for fd in (info_w, block_r, block_w, info_r, pfd):
+            if fd is not None:
+                os.close(fd)
+
+
 def main(argv):
-    dns = None
-    if len(argv) >= 5 and argv[3] == "--dns":
-        dns, argv = argv[4], argv[:3] + argv[5:]
+    if (argv[:1] == ["--ns-setup-in"] and len(argv) in (3, 4) and argv[1].isdigit() and argv[2].isdigit()
+            and argv[3:] in ([], ["--lo6"])):
+        return ns_setup_in(int(argv[1]), int(argv[2]), lo6=argv[3:] == ["--lo6"])
+    dns, listens, sealed, setup, lo6 = None, [], None, False, False
+    while len(argv) >= 4 and argv[3] in ("--setup-ns", "--lo6") or len(argv) >= 5 and argv[3] in ("--dns", "--log-max", "--listen", "--seal"):
+        if argv[3] == "--setup-ns":
+            setup, argv = True, argv[:3] + argv[4:]
+            continue
+        if argv[3] == "--lo6":
+            lo6, argv = True, argv[:3] + argv[4:]
+            continue
+        if argv[3] == "--dns":
+            dns = argv[4]
+        elif argv[3] == "--listen":
+            fd, _, path = argv[4].partition("=")
+            if not fd.isdigit() or not 3 <= int(fd) <= 255 or not path:
+                print(f"lsk-netd: --listen takes <fd>=<path>, not {argv[4]!r}", file=sys.stderr)
+                return 2
+            listens.append((int(fd), path))
+        elif argv[3] == "--seal":
+            sealed = argv[4]
+        elif argv[4].isdigit():
+            cut["max"] = max(4096, int(argv[4]))
+        argv = argv[:3] + argv[5:]
     if len(argv) < 5 or argv[3] != "--":
-        print("usage: lsk-netd <sock> <log> <who> [--dns <dns-sock>] -- <argv...>", file=sys.stderr)
+        print("usage: lsk-netd <sock> <log> <who> [--dns <dns-sock>] [--log-max <bytes>] [--listen <fd>=<path>]... "
+              "[--seal <dir>] [--setup-ns [--lo6]] -- <argv...>", file=sys.stderr)
+        return 2
+    if lo6 and not setup:
+        print("lsk-netd: --lo6 takes --setup-ns", file=sys.stderr)
+        return 2
+    if setup and os.path.basename(argv[4]) != "bwrap":
+        print("lsk-netd: --setup-ns takes a bwrap command", file=sys.stderr)
         return 2
     sock, logpath, who, cmd = argv[0], argv[1], argv[2], argv[4:]
+    begin(logpath)
     threading.Thread(target=serve, args=(listen(sock), logpath, who), daemon=True).start()
     if dns:
         threading.Thread(target=serve_dns, args=(listen(dns),), daemon=True).start()
+    fds = tuple(pass_listening(fd, path) for fd, path in listens)
+    if sealed:
+        seal(sealed)
     log(logpath, who, f"network up: {sock}" + (f" and DNS {dns}" if dns else "") + " (public addresses only)")
-    child = subprocess.Popen(cmd)
-
-    def forward(signum, frame):
-        try:
-            child.send_signal(signum)
-        except OSError:
-            pass
-    signal.signal(signal.SIGTERM, forward)
-    signal.signal(signal.SIGINT, forward)
+    signal.signal(signal.SIGTERM, on_signal)     # before anything starts: a stop during the setup ends the sandbox
+    signal.signal(signal.SIGINT, on_signal)
+    try:
+        if setup:
+            child, said = start_set_up(cmd, fds, lo6)
+        else:
+            with signals_held():
+                child = RUN["child"] = subprocess.Popen(cmd, pass_fds=fds)
+                RUN["live"] = True
+    except Stopped as e:
+        child, said = None, f"stopped (signal {e.args[0]}) during its setup"
+    if child is None:
+        log(logpath, who, f"namespace NOT set up, so nothing ran in it: {said}")
+        print(f"lsk-netd: the AVD's network namespace could not be set up, so nothing ran in it: {said}",
+              file=sys.stderr)
+        log(logpath, who, "network down (its namespace was not set up)", last=True)
+        for path in (sock, dns):
+            try:
+                if path:
+                    os.unlink(path)
+            except OSError:
+                pass
+        return 128 + RUN["stop"] if RUN["stop"] else 1
+    if setup:
+        log(logpath, who, f"namespace: {said}")
     rc = child.wait()
-    log(logpath, who, f"network down ({cmd[0]} exited {rc})")
+    log(logpath, who, f"network down ({cmd[0]} exited {rc})", last=True)
     for path in (sock, dns):
         try:
             if path:
                 os.unlink(path)
         except OSError:
-            pass
+            pass                    # in a sealed run folder: lsk-job removes the folder
     return rc if rc >= 0 else 128 - rc
 
 

@@ -38,6 +38,15 @@ last = time.time()
 lock = threading.Lock()
 
 
+def note(text):
+    """A line in the box's log. Its stdout is a pipe that lsk-logcap reads outside the box (S-7): a reader that is gone
+    must never stop a box stop or the idle exit."""
+    try:
+        print(f"{time.strftime('%F %T')} {text}", flush=True)
+    except OSError:
+        pass
+
+
 def frame(conn, kind, data):
     conn.sendall(kind + struct.pack(">I", len(data)) + data)
 
@@ -105,7 +114,7 @@ def handle(conn):
             return
         if req.get("exit"):                    # sent by lsk-job (box stop / remove-peer)
             conn.sendall(b"BYE!")              # conn stays open: its EOF tells the caller we exited
-            print(f"{time.strftime('%F %T')} box stop requested", flush=True)
+            note("box stop requested")
             shutdown()
         with lock:
             active += 1
@@ -293,8 +302,7 @@ def main():
     os.chmod(SOCK, 0o600)
     srv.listen(8)
     srv.settimeout(30)
-    print(f"{time.strftime('%F %T')} box up pid={os.getpid()} idle={IDLE}s"
-          + "".join(f" relay 127.0.0.1:{port}->{path}" for port, path in RELAYS), flush=True)
+    note(f"box up pid={os.getpid()} idle={IDLE}s" + "".join(f" relay 127.0.0.1:{port}->{path}" for port, path in RELAYS))
     while True:
         try:
             conn, _ = srv.accept()
@@ -302,7 +310,7 @@ def main():
         except socket.timeout:
             with lock:
                 if active == 0 and time.time() - last > IDLE:
-                    print(f"{time.strftime('%F %T')} box idle, exiting (daemons stop with it)", flush=True)
+                    note("box idle, exiting (daemons stop with it)")
                     shutdown()
 
 

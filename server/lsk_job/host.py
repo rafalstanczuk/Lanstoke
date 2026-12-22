@@ -1,10 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Rafał Stańczuk and the Lanstoke contributors
-"""This host's measurements: available memory (ZFS cache counted), file system types."""
+"""This host's measurements: available memory (ZFS cache counted), the load, the CPUs, file system types."""
+import os
 from pathlib import Path
 
 
 ARCSTATS = Path("/proc/spl/kstat/zfs/arcstats")
+LOADAVG = Path("/proc/loadavg")
+
+
+def cpus():
+    """This host's CPU count (what the load is measured against)."""
+    return os.cpu_count() or 1
+
+
+def load1():
+    """This host's load average over the last minute, or None when /proc does not say."""
+    try:
+        return float(LOADAVG.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def zfs_cache_mb():

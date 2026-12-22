@@ -1,0 +1,331 @@
+# What protocol-surface.py reads from the code: each side's surface for its number in PROTOCOL (written by its --write).
+[server]
+names avd create setting: cores
+names avd create setting: data
+names avd create setting: device
+names avd create setting: heap
+names avd create setting: keyboard
+names avd create setting: ram
+names avd create setting: sdcard
+names avd start word: for
+names avd start word: gpu
+names avd start word: queue
+names avd start word: setup
+names device action: clear
+names device action: clear-outputs
+names device action: dismiss-dialogs
+names device action: finger
+names device action: install
+names device action: instrument
+names device action: key
+names device action: launch
+names device action: logcat
+names device action: logcat-clear
+names device action: logcat-size
+names device action: orchestrate
+names device action: pull
+names device action: reboot
+names device action: screenshot
+names device action: shell
+names device action: stop-app
+names device action: swipe
+names device action: tap
+names device action: text
+names device action: ui-dump
+names device action: uninstall
+names gpu mode: swiftshader
+names gpu mode: swiftshader_indirect
+names gradle word: --build-cache
+names gradle word: --configuration-cache
+names gradle word: --console=plain
+names gradle word: --continue
+names gradle word: --dry-run
+names gradle word: --exclude-task
+names gradle word: --full-stacktrace
+names gradle word: --info
+names gradle word: --max-workers
+names gradle word: --no-build-cache
+names gradle word: --no-configuration-cache
+names gradle word: --no-daemon
+names gradle word: --no-parallel
+names gradle word: --offline
+names gradle word: --parallel
+names gradle word: --profile
+names gradle word: --quiet
+names gradle word: --refresh-dependencies
+names gradle word: --rerun
+names gradle word: --rerun-tasks
+names gradle word: --stacktrace
+names gradle word: --tests
+names gradle word: --warning-mode=all
+names gradle word: -q
+names gradle word: -x
+names gradle word form: -P
+names gradle word form: env=
+names instrument word: root
+names job: avd
+names job: box
+names job: cancel
+names job: clean
+names job: device
+names job: errors
+names job: events
+names job: follow
+names job: gradle
+names job: help
+names job: jobs
+names job: log
+names job: ping
+names job: projects
+names job: queue
+names job: remove
+names job: reserve
+names job: sdk
+names job: state
+names job: status
+names job: test
+names job: update
+names job word: avd create
+names job word: avd delete
+names job word: avd images
+names job word: avd keep
+names job word: avd list
+names job word: avd log
+names job word: avd setup save
+names job word: avd start
+names job word: avd stop
+names job word: avd uninstall
+names job word: avd wipe
+names job word: box stop
+names job word: reserve emus
+names job word: reserve list
+names job word: reserve release
+names job word: sdk install
+names job word: sdk list
+names lanstoke job word: any-owner
+names lanstoke job word: client
+names lanstoke job word: for=
+names lanstoke job word: in=
+names lanstoke job word: install=replace
+names lanstoke job word: kind=
+names lanstoke job word: mine
+names lanstoke job word: note=
+names lanstoke job word: owner=
+names lanstoke job word: queue=no
+names lanstoke job word: running
+names lanstoke job word: since=
+names logcat buffer: all
+names logcat buffer: crash
+names logcat buffer: events
+names logcat buffer: main
+names logcat buffer: radio
+names logcat buffer: system
+names sdk install package: build-tools
+names sdk install package: cmake
+names sdk install package: ndk
+names sdk install package: platforms
+names shell command: am
+names shell command: appops
+names shell command: cat
+names shell command: cmd
+names shell command: content
+names shell command: date
+names shell command: dumpsys
+names shell command: getprop
+names shell command: id
+names shell command: input
+names shell command: locksettings
+names shell command: ls
+names shell command: pidof
+names shell command: pm
+names shell command: ps
+names shell command: run-as
+names shell command: setprop
+names shell command: settings
+names shell command: stat
+names shell command: svc
+names shell command: uptime
+names shell command: wm
+query job: errors
+query job: follow
+query job: help
+query job: jobs
+query job: log
+query job: ping
+query job: projects
+query job: queue
+query job: state
+query job: status
+is_query: return (j in QUERY_JOBS or (j == "avd" and a[:1] in (["list"], ["images"], ["log"])) or (j == "sdk" and a[:1] == ["list"]) or (j == "reserve" and a[:1] == ["list"]))
+rule server/lsk-ssh-gate WORD: ^[A-Za-z0-9._:=,/@+*#$%-]{1,256}$
+rule server/lsk-ssh-gate PROJECT: ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$
+rule server/lsk-ssh-gate VERSION_WORD: ^v=([0-9]{1,6})$
+rule server/lsk-server.py WORD: ^[A-Za-z0-9._:=,/@+*#$%-]{1,256}$
+rule server/lsk-server.py PEER_RE: ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$
+rule server/lsk-server.py SID_RE: ^[0-9]{8}-[0-9]{6}-r[0-9a-f]{6}$
+rule server/lsk-server.py FROM_RE: ^from=[0-9]{1,15}$
+rule server/lsk-server.py JOB_ID_RE: ^[0-9]{8}-[0-9]{6}-[a-z-]{1,32}-[0-9]{1,10}$
+rule server/lsk-server.py OWNER_RE: ^owner=_?[A-Za-z0-9][A-Za-z0-9._-]{0,31}$
+rule server/lsk-server.py FROM_AT_RE: ^from=([0-9]{8}-[0-9]{6}-[a-z-]{1,32}-[0-9]{1,10}):([0-9]{1,15})$
+rule server/lsk-server.py FID_RE: ^fid=[0-9a-f]{16}$
+rule server/lsk-server.py IDLE_RE: ^idle$
+rule server/lsk_job/settings.py WORD: ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$
+rule server/lsk_job/dispatch.py PROJECT: ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$
+rule server/lsk_job/devices.py PKG: ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$
+rule server/lsk_job/devices.py COMP: ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+/[A-Za-z0-9_.$]+$
+rule server/lsk_job/devices.py INT: ^[0-9]{1,5}$
+rule server/lsk_job/devices.py SHELL_WORD: ^(?!.*(?:localfilesystem:|/proc/self/fd))[A-Za-z0-9._,:/=@+%-][A-Za-z0-9._,:/=@+%#-]{0,199}$
+rule server/lsk_job/devices.py EXTRA_KEY: ^[A-Za-z][A-Za-z0-9_.]{0,63}$
+rule server/lsk_job/devices.py LOG_FILTER: ^([A-Za-z0-9._-]{1,64}|\*):[VDIWEFS]$
+rule server/lsk_job/devices.py LOGCAT_SIZE: ^([0-9]{1,6})([KM])$
+rule server/lsk_job/devices.py DEV_PATH: ^/(sdcard|storage/emulated/0|data/local/tmp)(/[A-Za-z0-9._-]{1,100}){1,8}$
+rule server/lsk_job/gradle.py TASK: ^:?[A-Za-z][A-Za-z0-9_.-]*(:[A-Za-z0-9_.-]+)*$
+rule server/lsk_job/gradle.py PROP: ^-P[A-Za-z0-9._-]{1,100}(=[A-Za-z0-9._,:/#@+=*$-]{0,200})?$
+rule server/lsk_job/gradle.py TESTS: ^[A-Za-z0-9_.*#$-]{1,200}$
+rule server/lsk_job/gradle.py WORKERS: ^--max-workers=([0-9]{1,2})$
+rule server/lsk_job/gradle.py ENV_WORD: ^env=([A-Z][A-Z0-9_]{0,63})=([A-Za-z0-9._,:/#@+=*$-]{0,200})$
+rule server/lsk_job/avds.py IMAGE: ^system-images/android-[0-9]+(\.[0-9]+)?(-ext[0-9]+)?/[a-z][a-z0-9_-]*/(x86_64|x86|arm64-v8a|armeabi-v7a)$
+rule server/lsk_job/sdk.py SDK_PKG: ^(platforms/android-[0-9]+(\.[0-9]+)?(-ext[0-9]+)?|build-tools/[0-9.]+(-rc[0-9]+)?|ndk/[0-9.]+|cmake/[0-9.]+)$
+rule server/lsk_job/jobs.py CURSOR_RE: ^after=([0-9a-f]{8})\.([0-9]{1,15})$
+rule server/lsk_job/jobio.py OWNER_WORD: ^owner=([A-Za-z0-9._-]{1,32})$
+rule server/lsk_job/setups.py REQUEST_WORD: ^[A-Za-z0-9._:=,/@+*#$%-]{1,256}$
+rule server/lsk_job/overview.py ERRORS_ARG: ^(since=)?([0-9]{1,4})$
+rule server/lsk_job/reserve.py COUNT: ^[0-9]{1,2}$
+rule server/lsk_job/reserve.py FOR_WORD: ^for=([0-9]{1,3})$
+rule server/lsk_job/reserve.py IN_WORD: ^in=([0-9]{1,3})$
+rule server/lsk_job/reserve.py NOTE_WORD: ^note=([A-Za-z0-9._-]{1,24})$
+rule server/lsk_job/reserve.py RESERVE_ID: ^r([1-9][0-9]{0,8})$
+line:  protocol={}
+line:  protocol={} accepts={} features={}
+line: ACK {}
+line: DOWN lsk-server
+line: END {} exit={}
+line: ERROR lsk-job
+line: ERROR lsk-server
+line: FOLLOWING
+line: HUNG lsk-server
+line: PONG
+line: QUEUED
+line: REFUSE
+line: REFUSE malformed request. jobs: {}
+line: REFUSE malformed request. usage: ssh <host> <job> [args]   (try: help)
+line: RESULT device install {}
+line: RESULT device setup fail
+line: RESULT device setup pass
+line: RESULT device {} {}
+line: RESULT sdk list fail
+line: RESULT {} {} {}
+line: STREAM {}
+line: avd {} idle={}m stops-in={}m (avd keep {})
+line: avd {} runs, stops-in={}m{} (avd keep {}{}; watch mine again before then)
+line: avd {} runs{} (avd keep {}{}; watch mine again before its idle stop)
+line: cursor: {}
+line: detail: results in workspace _out/{}/
+line: device crashes ({} lines, all in _out/{}/crash.txt):
+line: errors ({} lines, all in _out/{}/errors.txt):
+line: job {} died:
+line: job {} failed={}
+line: job {} is
+line: job {} late
+line: job {} phase={}
+line: job {} pos={}/{}
+line: job {} running,
+line: job {} stage={}
+line: job {} stalled
+line: job {} tasks={}/~{}
+line: job {} tests={}{}
+line: job {} was
+line: lsk-server commit {}
+line: lsk-server commit {}{}
+line: no job of owner={}
+line of follow, alone: b'\n'
+announced at the end of: PONG {}
+announced at the end of: lsk-server commit
+never refused for a number: events help ping update
+the gate tells requests apart by: ' --sender'
+the gate tells requests apart by: '--sender'
+the gate tells requests apart by: 'events'
+the gate tells requests apart by: 'follow'
+the gate tells requests apart by: 'rsync --server'
+the gate tells requests apart by: 'stream'
+verdict devices.py device(): fail fail fail pass pass pass
+verdict devices.py run_tests(): verdict=aborted verdict=fail verdict=pass
+verdict dispatch.py main(): aborted fail fail pass pass pass pass pass
+verdict dispatch.py run(): aborted aborted aborted
+verdict gradle.py do_gradle(): verdict=aborted verdict=aborted verdict=fail verdict=fail verdict=pass
+exit lsk-ssh-gate -: _exit -> 1
+exit lsk-ssh-gate -: exit -> main()
+exit lsk-ssh-gate hangup: _exit -> 1
+exit lsk-ssh-gate main: refuse "REFUSE 'local' is this" -> 2 (its default)
+exit lsk-ssh-gate main: refuse 'REFUSE malformed request. usage:' -> 2 (its default)
+exit lsk-ssh-gate main: refuse 'REFUSE this key has' -> 2 (its default)
+exit lsk-ssh-gate main: refuse hung() or down() -> 3
+exit lsk-ssh-gate main: refuse hung() or down() -> 3
+exit lsk-ssh-gate main: refuse hung() or down() -> 3
+exit lsk-ssh-gate main: refuse wrong -> 2 (its default)
+exit lsk-ssh-gate main: return 0 if r.status == 200 else 2
+exit lsk-ssh-gate main: return 3
+exit lsk-ssh-gate main: return 3
+exit lsk-ssh-gate main: return rc
+exit lsk-ssh-gate watchdog: _exit -> 3
+exit lsk-ssh-gate watchdog: refuse hung() or down() -> 3
+exit lsk-server.py (HTTP) -: exit -> main()
+exit lsk-server.py (HTTP) _auth_ok: 'REFUSE bad or missing' -> 401
+exit lsk-server.py (HTTP) _command: 'ERROR lsk-server could not' -> 500
+exit lsk-server.py (HTTP) _events: 'REFUSE no stream {}' -> 404
+exit lsk-server.py (HTTP) _events: 'REFUSE stream {} is' -> 403
+exit lsk-server.py (HTTP) _events: 'REFUSE usage: events <stream-id>' -> 400
+exit lsk-server.py (HTTP) _follow_jobs: 'REFUSE follow: this CLIENT' -> 429
+exit lsk-server.py (HTTP) _follow_jobs: 'REFUSE job {} is' -> 403
+exit lsk-server.py (HTTP) _follow_jobs: 'REFUSE no such job' -> 404
+exit lsk-server.py (HTTP) _follow_jobs: usage -> 400
+exit lsk-server.py (HTTP) _peer_ok: 'REFUSE address not allowed' -> 403
+exit lsk-server.py (HTTP) do_GET: 'PONG {}' -> 200
+exit lsk-server.py (HTTP) do_GET: 'REFUSE unknown path. GET' -> 404
+exit lsk-server.py (HTTP) do_POST: "REFUSE '{}' is this" -> 403
+exit lsk-server.py (HTTP) do_POST: 'REFUSE malformed request. jobs:' -> 400
+exit lsk-server.py (HTTP) do_POST: 'REFUSE unknown path' -> 404
+exit lsk-job main: return 0
+exit lsk-job main: return 0 if gradle.do_gradle() == 0 else 1
+exit lsk-job main: return 0 if ok else 1
+exit lsk-job main: return 0 if rc == 0 else 1
+exit lsk-job main: return 1
+exit lsk-job main: return devices.device() or 0
+exit lsk-job main: return rc
+exit lsk-job main: return update.update()
+exit lsk-job run: exit -> 1
+exit lsk-job run: exit -> 130
+exit lsk-job run: exit -> 2
+exit lsk-job run: exit -> ended_rc()
+exit lsk-job run: exit -> ended_rc()
+exit lsk-job run: exit -> ended_rc()
+exit lsk-job run: exit -> ended_rc()
+exit lsk-job run: exit -> rc
+[client]
+reads RESULT_RE: ^RESULT [0-9]+-[0-9]+-[a-z-]+-[0-9]+ (pass|fail|aborted)( |$)
+reads DEVICE_RESULT_RE: ^RESULT device [a-z-]+ (pass|fail)( |$)
+reads SDK_RESULT_RE: ^RESULT sdk install [A-Za-z0-9._/-]+ (pass|fail)( |$)
+reads SDKLIST_RESULT_RE: ^RESULT sdk list (pass|fail)( |$)
+reads SETTLE_RE: ^(ACK [0-9]+-[0-9]+-[a-z-]+-[0-9]+ |REFUSE |DOWN |HUNG |ERROR )
+reads SID_SED: s/^STREAM \([0-9]\{8\}-[0-9]\{6\}-r[0-9a-f]\{6\}\)$/\1/p
+reads JOB_ID_RE: ^[0-9]{8}-[0-9]{6}-[a-z-]+-[0-9]+$
+reads STREAM_ID_RE: ^[0-9]{8}-[0-9]{6}-r[0-9a-f]{6}$
+is_query: [[ "$1" =~ ^(ping|help|status|projects|jobs|log|events|state|follow|errors|queue)$ ]] || [[ "$1" == avd && "${2:-}" =~ ^(list|images|log)$ ]] || [[ "$1" == sdk && "${2:-}" == list ]] || [[ "$1" == reserve && "${2:-}" == list ]]
+word rule: ^[A-Za-z0-9._:=,/@+*#$%-]{1,256}$
+fid rule: ^[0-9a-f]{16}$
+follow reads CHANGE: ^(job|RESULT) ([0-9]{8}-[0-9]{6}-[a-z-]+-[0-9]+) 
+follow reads END: ^(RESULT [^ ]+ |job [^ ]+ died: )
+follow reads WARN: ^avd [^ ]+ (idle=[0-9]+m stops-in=[0-9]+m |runs[,( ])
+follow tells a line by: == \n
+follow tells a line by: starts FOLLOWING 
+follow tells a line by: starts no job of owner=
+follow tells a line by: holds  stalled quiet=
+adds: stream
+adds: events <stream-id> from=<n>
+adds: v=<CLIENT_PROTOCOL>
+adds: owner=<label>
+adds: follow from=<n> | from=<job-id>:<n>
+adds: follow fid=<id>
+adds: follow owner=<label> idle
+never leads with v= on: events help ping update
+exit lsk-client.sh: [0, 1, 2, 3, 10, 11, 129, 141, 143, 255]
